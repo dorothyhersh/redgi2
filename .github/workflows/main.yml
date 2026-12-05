@@ -1,0 +1,119 @@
+name: scrape
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Base URL"
+        default: "https://www.redgifs.com/explore"
+      list_path:
+        description: "Creators list path (appended to base URL)"
+        default: "/creators"
+      mode:
+        description: "discover | seed | html"
+        default: "discover"
+      seed:
+        description: "Comma-separated usernames (for seed mode)"
+        default: "kyliedesire1,petrabanx"
+      target_creators:
+        description: "Creators in workbook"
+        default: "5"
+      max_videos:
+        description: "Videos per creator (0 = ALL videos)"
+        default: "30"
+      download_videos:
+        description: "Download video files (1 = yes, 0 = no)"
+        default: "1"
+      download_thumbs:
+        description: "Download thumbnail images (1 = yes, 0 = no)"
+        default: "1"
+      reset_status:
+        description: "Revisit creators already marked done (1 = yes)"
+        default: "0"
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scrape
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Chromium
+        run: playwright install --with-deps chromium
+
+      - name: Install rclone and write config from secret
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "RCLONE_CONF secret is empty - Mega upload will be skipped"
+            exit 0
+          fi
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          echo "MEGA_REMOTE=mega:redgif" >> "$GITHUB_ENV"
+          rclone mkdir mega:redgif
+
+      - name: Run scraper
+        env:
+          BASE_URL: ${{ inputs.base_url || 'https://www.redgifs.com/explore' }}
+          LIST_PATH: ${{ inputs.list_path || '/creators' }}
+          MODE: ${{ inputs.mode || 'discover' }}
+          SEED: ${{ inputs.seed || 'kyliedesire1,petrabanx' }}
+          TARGET_CREATORS: ${{ inputs.target_creators }}
+          MAX_VIDEOS: ${{ inputs.max_videos }}   # 0 = all videos; empty (scheduled run) -> script default 30
+          RESET_STATUS: ${{ inputs.reset_status || '0' }}
+          DOWNLOAD_VIDEOS: ${{ inputs.download_videos || '1' }}
+          DOWNLOAD_THUMBS: ${{ inputs.download_thumbs || '1' }}
+        run: python scrape.py
+
+      # safety net: if the scraper crashed, still push leftovers + the workbook to Mega
+      - name: Final upload to Mega
+        if: always()
+        run: |
+          if [ -n "$MEGA_REMOTE" ] && command -v rclone >/dev/null; then
+            [ -d downloads ] && rclone move downloads "$MEGA_REMOTE" --transfers 2 --delete-empty-src-dirs --retries 5 || true
+            [ -f foodies_data.xlsx ] && rclone copyto foodies_data.xlsx "$MEGA_REMOTE/foodies_data.xlsx" --retries 5 || true
+          fi
+
+      - name: Upload workbook + debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foodies-data
+          path: |
+            foodies_data.xlsx
+            debug_*.png
+            debug_*.html
+          if-no-files-found: ignore
+
+      # keeps the workbook between runs so scraping resumes
+      - name: Commit workbook
+        if: always()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add foodies_data.xlsx || true
+          git diff --cached --quiet || git commit -m "update foodies_data.xlsx"
+          git pull --rebase || true
+          git push || true
