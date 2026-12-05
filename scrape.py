@@ -14,6 +14,8 @@ from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 BASE = os.getenv("BASE_URL", "https://www.redgifs.com/explore")
 LIST_URL = BASE + os.getenv("LIST_PATH", "/creators")
 
+SCRAPER = os.getenv("SCRAPER", "api")                 # "api" (RedGifs API, default) | "browser" (Playwright)
+CREATOR_ORDER = os.getenv("CREATOR_ORDER", "best")    # api discover order: best | latest | ...
 MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "html"
 SEED = [s for s in os.getenv("SEED", "kyliedesire1,petrabanx").split(",") if s.strip()]
 LIST_HTML = os.getenv("LIST_HTML", "creators.html")
@@ -97,12 +99,23 @@ for col in CREATOR_COLS:
     if col not in creators.columns:
         creators[col] = ""
 creators = creators[CREATOR_COLS]
+# pandas 3 uses read-only string arrays; plain object columns allow in-place edits
+creators = creators.astype(object)
+videos = videos.astype(object)
 
 
 def save():
     with pd.ExcelWriter(XLSX, engine="openpyxl") as xw:
         creators.to_excel(xw, sheet_name="Creators", index=False)
         videos.to_excel(xw, sheet_name="Videos", index=False)
+
+
+def unfreeze():
+    """pandas 3 turns columns into read-only 'str' arrays after row-appends via .loc[len]=;
+    cast back to plain object columns so .at[...] edits keep working."""
+    global creators, videos
+    creators = creators.astype(object).copy()
+    videos = videos.astype(object).copy()
 
 
 # ================= HELPERS =================
@@ -134,6 +147,7 @@ def add_creator_paths(paths):
         known.add(h)
         creators.loc[len(creators)] = [h, h.rsplit("/", 1)[-1], "", "", "", "", "", "", "", "", "pending"]
         added += 1
+    unfreeze()
     save()
     print(f"added {added} new creators; total {len(creators)} (target {TARGET_CREATORS})")
 
@@ -495,6 +509,7 @@ def download_all():
     (filenames, meta_checked). Files are uploaded to Mega every few videos."""
     if not (DOWNLOAD_VIDEOS or DOWNLOAD_THUMBS or ENRICH_META) or videos.empty:
         return
+    unfreeze()
     sess, token = _session(), None
     rows = []
     for idx in videos.index:
@@ -563,18 +578,170 @@ def download_all():
     mega_push()
 
 
-# ================= RUN =================
-async def run():
-    global creators, videos
-    if RESET_STATUS:
-        creators["status"] = "pending"
-        save()
+# ================= API SCRAPER (default; no browser needed) =================
+class RG:
+    """Tiny RedGifs API client: temporary token, retry on 401/429, same UA/IP for everything."""
+    def __init__(self):
+        self.s = _session()
+        self.token = None
 
-    await get_creator_paths()
+    def get(self, path, **params):
+        last = None
+        for attempt in range(4):
+            if not self.token:
+                self.token = _api_token(self.s)
+            r = self.s.get(f"{RG_API}{path}", params=params, timeout=30,
+                           headers={"Authorization": f"Bearer {self.token}"})
+            if r.status_code == 401:
+                self.token = None
+                continue
+            if r.status_code == 429:
+                time.sleep(10 * (attempt + 1))
+                continue
+            if r.status_code >= 400:
+                last = f"HTTP {r.status_code}: {r.text[:150]}"
+                break
+            return r.json()
+        raise RuntimeError(last or "API refused (401/429)")
+
+
+def api_discover(rg, need):
+    paths, page = [], 1
+    order = CREATOR_ORDER
+    while len(paths) < need + 10 and page <= 30:
+        try:
+            data = rg.get("/creators/search", page=page, order=order)
+        except Exception as e:
+            if order != "latest":
+                print(f"  creators order '{order}' failed ({str(e)[:80]}) -> trying 'latest'")
+                order = "latest"
+                continue
+            print("  creator discovery failed:", str(e)[:120])
+            break
+        items = data.get("items") or data.get("creators") or []
+        if not items:
+            break
+        for it in items:
+            if it.get("username"):
+                paths.append(f"/users/{it['username']}")
+        if page >= (data.get("pages") or page):
+            break
+        page += 1
+        time.sleep(0.5)
+    return paths
+
+
+def get_creator_paths_api(rg):
+    need = TARGET_CREATORS - len(creators)
+    if MODE != "seed" and need <= 0:
+        print("creator target already met")
+        return
+    if MODE == "discover":
+        paths = api_discover(rg, need)
+        if len(paths) < need:
+            print("API discovery found too few -> adding saved HTML, then SEED")
+            paths += paths_from_html(LIST_HTML) + paths_from_seed()
+    elif MODE == "html":
+        paths = paths_from_html(LIST_HTML)
+    else:
+        paths = paths_from_seed()
+    add_creator_paths(paths)
+
+
+def api_profile(rg, username):
+    u = rg.get(f"/users/{username}").get("user") or {}
+    links = []
+    for l in (u.get("links") or []):
+        links.append((l.get("url") or l.get("title") or "") if isinstance(l, dict) else str(l))
+    return {
+        "display_name": u.get("name") or username,
+        "verified": "yes" if u.get("verified") else "no",
+        "avatar_url": u.get("profileImageUrl") or "",
+        "bio": (u.get("description") or "").strip(),
+        "post_count": str(u.get("publishedGifs") if u.get("publishedGifs") is not None else (u.get("gifs") or "")),
+        "followers": str(u.get("followers") if u.get("followers") is not None else ""),
+        "views": str(u.get("views") if u.get("views") is not None else ""),
+        "links": " | ".join(x for x in links if x),
+    }
+
+
+def api_user_gifs(rg, username, limit):
+    """newest first; limit=None -> every page"""
+    out, page = [], 1
+    while True:
+        data = rg.get(f"/users/{username}/search", page=page, count=80, order="recent", type="g")
+        gifs = data.get("gifs") or []
+        out += gifs
+        pages = data.get("pages") or 1
+        print(f"  {username}: page {page}/{pages} -> {len(out)} gifs")
+        if not gifs or page >= pages or (limit and len(out) >= limit):
+            break
+        page += 1
+        time.sleep(0.5)
+    return out[:limit] if limit else out
+
+
+def run_api(pending, rg):
+    global videos
+    for path in pending:
+        username = path.rsplit("/", 1)[-1]
+        print("->", path)
+        i = creators.index[creators.creator_path == path][0]
+        try:
+            profile = api_profile(rg, username)
+        except Exception as e:
+            print("  profile failed:", str(e)[:150])
+            continue
+        for k, v in profile.items():
+            creators.at[i, k] = v
+
+        have = int((videos["creator_path"] == path).sum())
+        want = None if ALL_VIDEOS else MAX_VIDEOS
+        try:
+            gifs = api_user_gifs(rg, username, None if want is None else want + have)
+        except Exception as e:
+            print("  gif list failed:", str(e)[:150])
+            continue
+
+        known = set(videos["video_id"])
+        added = 0
+        for g in gifs:
+            gid = g.get("id")
+            if not gid or gid in known:
+                continue
+            if want is not None and have + added >= want:
+                break
+            desc = (g.get("description") or "").strip()
+            tags = [t for t in (g.get("tags") or []) if t]
+            hashtags = set("#" + re.sub(r"\W+", "", t.lower()) for t in tags) | set(tags_from(desc).split())
+            urls = g.get("urls") or {}
+            created = g.get("createDate")
+            uploaded = ""
+            if isinstance(created, (int, float)):
+                uploaded = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created))
+            poster = urls.get("poster") or ""
+            videos.loc[len(videos)] = [path, gid, (g.get("title") or "").strip(), desc,
+                                       " ".join(sorted(h for h in hashtags if len(h) > 1)),
+                                       f"https://www.redgifs.com/watch/{gid}", poster, uploaded,
+                                       "", "", "1"]
+            known.add(gid)
+            added += 1
+        unfreeze()
+
+        total = have + added
+        expected = target_for(post_total(profile))
+        creators.at[i, "status"] = "done" if (expected is None or total >= expected) else "partial"
+        save()
+        print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
+
+
+# ================= RUN =================
+def compute_pending():
     def bad_thumb_mask():
         return videos["thumbnail_full_url"].map(is_bad_url)
 
     need_fix = set(videos.loc[bad_thumb_mask(), "creator_path"])
+
     def needs_more(path):
         row = creators.loc[creators.creator_path == path].iloc[0]
         have = int((videos["creator_path"] == path).sum())
@@ -588,6 +755,13 @@ async def run():
         wanted = set(paths_from_seed())
         pending = [p for p in pending if p in wanted]
     print("creators to process:", len(pending))
+    return pending
+
+
+async def run_browser(pending):
+    global creators, videos
+    def bad_thumb_mask():
+        return videos["thumbnail_full_url"].map(is_bad_url)
 
     async with async_playwright() as p:
         b, page = await new_page(p)
@@ -657,6 +831,7 @@ async def run():
                 videos.loc[len(videos)] = [path, t["id"], title, desc,
                                            tags_from(f"{title} {desc}"),
                                            watch_url, full, uploaded, "", "", ""]
+            unfreeze()
 
             total = have + len(todo)
             expected = target_for(post_total(profile))
@@ -664,6 +839,23 @@ async def run():
             save()
             print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
         await b.close()
+
+
+async def run():
+    global creators, videos
+    if RESET_STATUS:
+        creators["status"] = "pending"
+        save()
+
+    if SCRAPER == "api":
+        rg = RG()
+        await asyncio.to_thread(get_creator_paths_api, rg)
+        pending = compute_pending()
+        await asyncio.to_thread(run_api, pending, rg)
+    else:
+        await get_creator_paths()
+        pending = compute_pending()
+        await run_browser(pending)
 
     await asyncio.to_thread(download_all)
     await asyncio.to_thread(mega_push)
