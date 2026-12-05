@@ -3,6 +3,9 @@ name: scrape
 on:
   workflow_dispatch:
     inputs:
+      scraper:
+        description: "api (RedGifs API, recommended) | browser (Playwright)"
+        default: "api"
       base_url:
         description: "Base URL"
         default: "https://www.redgifs.com/explore"
@@ -56,7 +59,8 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Install Chromium
+      - name: Install Chromium (browser scraper only)
+        if: ${{ inputs.scraper == 'browser' }}
         run: playwright install --with-deps chromium
 
       - name: Install rclone and write config from secret
@@ -76,6 +80,7 @@ jobs:
 
       - name: Run scraper
         env:
+          SCRAPER: ${{ inputs.scraper || 'api' }}
           BASE_URL: ${{ inputs.base_url || 'https://www.redgifs.com/explore' }}
           LIST_PATH: ${{ inputs.list_path || '/creators' }}
           MODE: ${{ inputs.mode || 'discover' }}
