@@ -590,7 +590,8 @@ class RG:
         for attempt in range(4):
             if not self.token:
                 self.token = _api_token(self.s)
-            r = self.s.get(f"{RG_API}{path}", params=params, timeout=30,
+            url = path if path.startswith("http") else f"{RG_API}{path}"
+            r = self.s.get(url, params=params, timeout=30,
                            headers={"Authorization": f"Bearer {self.token}"})
             if r.status_code == 401:
                 self.token = None
@@ -603,6 +604,9 @@ class RG:
                 break
             return r.json()
         raise RuntimeError(last or "API refused (401/429)")
+
+
+PROFILE_CACHE = {}
 
 
 def api_discover(rg, need):
@@ -623,6 +627,7 @@ def api_discover(rg, need):
             break
         for it in items:
             if it.get("username"):
+                PROFILE_CACHE[it["username"].lower()] = it
                 paths.append(f"/users/{it['username']}")
         if page >= (data.get("pages") or page):
             break
@@ -648,29 +653,59 @@ def get_creator_paths_api(rg):
     add_creator_paths(paths)
 
 
-def api_profile(rg, username):
-    u = rg.get(f"/users/{username}").get("user") or {}
+def _profile_from(u, username):
     links = []
     for l in (u.get("links") or []):
         links.append((l.get("url") or l.get("title") or "") if isinstance(l, dict) else str(l))
+
+    def num(*keys):
+        for k in keys:
+            if u.get(k) is not None:
+                return str(u[k])
+        return ""
     return {
         "display_name": u.get("name") or username,
         "verified": "yes" if u.get("verified") else "no",
-        "avatar_url": u.get("profileImageUrl") or "",
+        "avatar_url": u.get("profileImageUrl") or u.get("profile_image_url") or "",
         "bio": (u.get("description") or "").strip(),
-        "post_count": str(u.get("publishedGifs") if u.get("publishedGifs") is not None else (u.get("gifs") or "")),
-        "followers": str(u.get("followers") if u.get("followers") is not None else ""),
-        "views": str(u.get("views") if u.get("views") is not None else ""),
+        "post_count": num("publishedGifs", "gifs"),
+        "followers": num("followers"),
+        "views": num("views"),
         "links": " | ".join(x for x in links if x),
     }
 
 
+def api_profile(rg, username, search_users=None):
+    """Try several sources, newest-style first; never raises (a missing profile must not block videos)."""
+    sources = []
+    cached = PROFILE_CACHE.get(username.lower())
+    if cached:
+        sources.append(("creator list", cached))
+    for u in (search_users or []):
+        if (u.get("username") or "").lower() == username.lower():
+            sources.append(("video search", u))
+    for label, url in (("v2", f"/users/{username}"), ("v1", f"https://api.redgifs.com/v1/users/{username}")):
+        try:
+            data = rg.get(url)
+            sources.append((label, data.get("user") or data))
+        except Exception as e:
+            print(f"  profile endpoint {label} failed: {str(e)[:70]}")
+    for label, u in sources:
+        if u and (u.get("name") or u.get("username")):
+            print(f"  profile from {label}")
+            return _profile_from(u, username)
+    print("  no profile data found - continuing with videos only")
+    return _profile_from({}, username)
+
+
 def api_user_gifs(rg, username, limit):
-    """newest first; limit=None -> every page"""
-    out, page = [], 1
+    """newest first; limit=None -> every page. returns (gifs, users-list-from-first-page)"""
+    out, users, page = [], [], 1
     while True:
         data = rg.get(f"/users/{username}/search", page=page, count=80, order="recent", type="g")
         gifs = data.get("gifs") or []
+        if page == 1:
+            users = data.get("users") or []
         out += gifs
         pages = data.get("pages") or 1
         print(f"  {username}: page {page}/{pages} -> {len(out)} gifs")
@@ -678,7 +713,7 @@ def api_user_gifs(rg, username, limit):
             break
         page += 1
         time.sleep(0.5)
-    return out[:limit] if limit else out
+    return (out[:limit] if limit else out), users
 
 
 def run_api(pending, rg):
@@ -687,21 +722,23 @@ def run_api(pending, rg):
         username = path.rsplit("/", 1)[-1]
         print("->", path)
         i = creators.index[creators.creator_path == path][0]
-        try:
-            profile = api_profile(rg, username)
-        except Exception as e:
-            print("  profile failed:", str(e)[:150])
-            continue
-        for k, v in profile.items():
-            creators.at[i, k] = v
 
         have = int((videos["creator_path"] == path).sum())
         want = None if ALL_VIDEOS else MAX_VIDEOS
         try:
-            gifs = api_user_gifs(rg, username, None if want is None else want + have)
+            gifs, users = api_user_gifs(rg, username, None if want is None else want + have)
         except Exception as e:
-            print("  gif list failed:", str(e)[:150])
+            msg = str(e)
+            print("  gif list failed:", msg[:150])
+            if "404" in msg:                       # creator no longer exists
+                creators.at[i, "status"] = "missing"
+                save()
             continue
+
+        profile = api_profile(rg, username, users)
+        for k, v in profile.items():
+            if v or not creators.at[i, k]:
+                creators.at[i, k] = v
 
         known = set(videos["video_id"])
         added = 0
@@ -730,7 +767,8 @@ def run_api(pending, rg):
 
         total = have + added
         expected = target_for(post_total(profile))
-        creators.at[i, "status"] = "done" if (expected is None or total >= expected) else "partial"
+        exhausted = want is None or len(gifs) < want + have      # API had no more videos to give
+        creators.at[i, "status"] = "done" if (expected is None or total >= expected or exhausted) else "partial"
         save()
         print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
 
@@ -748,9 +786,12 @@ def compute_pending():
         tgt = target_for(post_total(row))
         return tgt is not None and have < tgt
 
+    def status_of(p):
+        return creators.loc[creators.creator_path == p, "status"].iloc[0]
+
     pending = [p for p in creators["creator_path"]
-               if creators.loc[creators.creator_path == p, "status"].iloc[0] != "done"
-               or p in need_fix or needs_more(p)]
+               if status_of(p) != "missing"
+               and (status_of(p) != "done" or p in need_fix or needs_more(p))]
     if MODE == "seed":                      # seed mode = only the creators you listed
         wanted = set(paths_from_seed())
         pending = [p for p in pending if p in wanted]
