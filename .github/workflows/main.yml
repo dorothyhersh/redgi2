@@ -1,5 +1,7 @@
 name: scrape
 
+# Manual start only (no daily schedule). A run starts the next one by itself
+# only when time ran out with work left and Mega still has room.
 on:
   workflow_dispatch:
     inputs:
@@ -13,17 +15,17 @@ on:
         description: "Creators list path (appended to base URL)"
         default: "/creators"
       mode:
-        description: "discover | seed | html"
-        default: "discover"
+        description: "add (new usernames + all pending) | discover | seed | html"
+        default: "add"
       seed:
-        description: "Comma-separated usernames (for seed mode)"
-        default: "kyliedesire1,petrabanx"
+        description: "New usernames, comma-separated (blank = just continue)"
+        default: ""
       target_creators:
-        description: "Creators in the Google Sheet"
+        description: "Creators in the Google Sheet (discover/html mode)"
         default: "5"
       max_videos:
         description: "Videos per creator (0 = ALL videos)"
-        default: "30"
+        default: "0"
       download_videos:
         description: "Download video files (1 = yes, 0 = no)"
         default: "1"
@@ -31,27 +33,29 @@ on:
         description: "Download thumbnail images (1 = yes, 0 = no)"
         default: "1"
       creator_folders:
-        description: "1 = a sub-folder per creator (redgif/<creator>/...), 0 = ALL files in one flat folder (redgif/...)"
+        description: "1 = sub-folder per creator, 0 = one flat folder"
         default: "1"
       reset_status:
         description: "Revisit creators already marked done (1 = yes)"
         default: "0"
-  schedule:
-    - cron: "0 3 * * *"
 
-# No commits are made any more (data lives in the Google Sheet), so read-only is enough.
 permissions:
   contents: read
+  actions: write      # needed to start the follow-up run
 
 concurrency:
   group: scrape
   cancel-in-progress: false
+  queue: max          # a manual run is never dropped by the automatic follow-up
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 360
     steps:
+      - name: Remember job start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -68,15 +72,13 @@ jobs:
         run: playwright install --with-deps chromium
 
       # RCLONE_CONF secret holds ONE remote per Mega account: [mega1], [mega2], [mega3] ...
-      # Files go to mega1 first; when it reaches MEGA_LIMIT_GB the next account is used.
-      # Only video/thumbnail files are uploaded to Mega - never the data (that is the Google Sheet).
       - name: Install rclone and write config from secret
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
           if [ -z "$RCLONE_CONF" ]; then
-            echo "RCLONE_CONF secret is empty - Mega upload will be skipped"
-            exit 0
+            echo "RCLONE_CONF secret is empty"
+            exit 1
           fi
           curl -fsSL https://rclone.org/install.sh | sudo bash
           mkdir -p ~/.config/rclone
@@ -92,30 +94,51 @@ jobs:
           done
 
       - name: Run scraper
+        id: scrape
+        timeout-minutes: 348
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          SCRAPER: ${{ inputs.scraper || 'api' }}
-          BASE_URL: ${{ inputs.base_url || 'https://www.redgifs.com/explore' }}
-          LIST_PATH: ${{ inputs.list_path || '/creators' }}
-          MODE: ${{ inputs.mode || 'discover' }}
-          SEED: ${{ inputs.seed || 'kyliedesire1,petrabanx' }}
+          SCRAPER: ${{ inputs.scraper }}
+          BASE_URL: ${{ inputs.base_url }}
+          LIST_PATH: ${{ inputs.list_path }}
+          MODE: ${{ inputs.mode }}
+          SEED: ${{ inputs.seed }}
           TARGET_CREATORS: ${{ inputs.target_creators }}
-          MAX_VIDEOS: ${{ inputs.max_videos }}   # 0 = all videos; empty (scheduled run) -> script default 30
-          RESET_STATUS: ${{ inputs.reset_status || '0' }}
-          DOWNLOAD_VIDEOS: ${{ inputs.download_videos || '1' }}
-          DOWNLOAD_THUMBS: ${{ inputs.download_thumbs || '1' }}
-          CREATOR_FOLDERS: ${{ inputs.creator_folders || '1' }}
-        run: python scrape.py
+          MAX_VIDEOS: ${{ inputs.max_videos }}
+          RESET_STATUS: ${{ inputs.reset_status }}
+          DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
+          DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
+          CREATOR_FOLDERS: ${{ inputs.creator_folders }}
+        run: |
+          # stop new work at minute 345 of the JOB (setup time included)
+          export RUN_MINUTES=$(( 345 - ($(date +%s) - JOB_START) / 60 ))
+          python scrape.py
 
-      # safety net: if the scraper crashed, still push leftover files to Mega and save the Google Sheet
       - name: Final upload to Mega
         if: always()
+        timeout-minutes: 8
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          CREATOR_FOLDERS: ${{ inputs.creator_folders || '1' }}
+          CREATOR_FOLDERS: ${{ inputs.creator_folders }}
         run: |
           if [ -n "$MEGA_REMOTES" ] && command -v rclone >/dev/null; then
             python scrape.py --push-only || true
+          fi
+
+      - name: Start follow-up run if work is left
+        if: ${{ !cancelled() }}      # cancelling a run by hand also stops the chain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUTS: ${{ toJSON(inputs) }}
+          CONTINUE: ${{ steps.scrape.outputs.continue }}
+        run: |
+          ELAPSED=$(( ($(date +%s) - JOB_START) / 60 ))
+          # "true" from the script, or the scraper was cut off by the time limit
+          if [ "$CONTINUE" = "true" ] || { [ -z "$CONTINUE" ] && [ "$ELAPSED" -ge 345 ]; }; then
+            echo "$INPUTS" | jq '.reset_status = "0"' |
+              gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
+          else
+            echo "No follow-up run needed"
           fi
 
       - name: Upload debug files
