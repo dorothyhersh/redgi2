@@ -1,8 +1,10 @@
 import asyncio
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import pandas as pd
 import requests
@@ -37,7 +39,16 @@ DOWNLOAD_THUMBS = os.getenv("DOWNLOAD_THUMBS", "1") == "1"    # save the full-si
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")        # downloads/<creator>/<id>.mp4
 DOWNLOAD_DELAY = float(os.getenv("DOWNLOAD_DELAY") or 1.0)   # seconds between videos
 ENRICH_META = os.getenv("ENRICH_META", "1") == "1"           # fill description + hashtags from the API
-MEGA_REMOTE = os.getenv("MEGA_REMOTE", "")                   # e.g. "mega:redgif" -> upload via rclone
+
+# ---- Mega upload with multiple accounts (rclone remotes) ----
+# MEGA_REMOTES = comma-separated rclone remote names in the order they should be filled,
+# e.g. "mega1,mega2,mega3". Files go to the first account that stays under MEGA_LIMIT_GB;
+# when it is full the next account is used.
+MEGA_REMOTES = [r.strip().rstrip(":") for r in os.getenv("MEGA_REMOTES", "").split(",") if r.strip()]
+MEGA_FOLDER = os.getenv("MEGA_FOLDER", "redgif")
+MEGA_LIMIT = int(float(os.getenv("MEGA_LIMIT_GB") or 19.8) * 1024 ** 3)   # switch account at this usage
+MEGA_FULL = False                                                          # True when every account is full
+
 RG_API = "https://api.redgifs.com/v2"
 XLSX = "foodies_data.xlsx"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -46,7 +57,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 CREATOR_COLS = ["creator_path", "username", "display_name", "verified", "bio",
                 "avatar_url", "post_count", "followers", "views", "links", "status"]
 VIDEO_COLS = ["creator_path", "video_id", "title", "description", "hashtags",
-              "watch_url", "thumbnail_full_url", "uploaded_at", "video_file", "thumbnail_file", "meta_checked"]
+              "watch_url", "thumbnail_full_url", "uploaded_at", "video_file", "thumbnail_file", "meta_checked",
+              "mega_account"]
 
 SEL = {
     "display_name": ".creatorInfo .userName",
@@ -487,20 +499,73 @@ def _ext(url, default):
     return os.path.splitext(urlparse(url).path)[1] or default
 
 
+# ---------- Mega: multi-account rotation ----------
+_mega_used = {}          # remote -> bytes used (read once via `rclone about`, then tracked locally)
+
+
+def _mega_about(remote):
+    """bytes used on the whole account (this is what Mega counts against the 20 GB)"""
+    try:
+        r = subprocess.run(["rclone", "about", f"{remote}:", "--json"],
+                           capture_output=True, text=True, timeout=180)
+        return int(json.loads(r.stdout).get("used") or 0)
+    except Exception as e:
+        print(f"  could not read usage of {remote}: {str(e)[:80]}")
+        return None
+
+
+def mega_pick(size):
+    """first account that can still take `size` more bytes without passing MEGA_LIMIT"""
+    for r in MEGA_REMOTES:
+        if r not in _mega_used:
+            u = _mega_about(r)
+            _mega_used[r] = u if u is not None else 0
+            print(f"  {r}: {_mega_used[r] / 1024 ** 3:.2f} GB used")
+        if _mega_used[r] + size <= MEGA_LIMIT:
+            return r
+    return None
+
+
 def mega_push(with_xlsx=True):
-    """Move downloaded files to MEGA_REMOTE (keeps creator sub-folders) and copy the workbook."""
-    if not MEGA_REMOTE:
+    """Upload downloaded files one by one, moving to the next Mega account when one is full.
+    Records the account of each video in the workbook (column mega_account)."""
+    global MEGA_FULL
+    if not MEGA_REMOTES:
         return
     if not shutil.which("rclone"):
-        print("  MEGA_REMOTE is set but rclone is not installed - skipping upload")
+        print("  MEGA_REMOTES is set but rclone is not installed - skipping upload")
         return
     flags = ["--retries", "5", "--low-level-retries", "10"]
-    if os.path.isdir(DOWNLOAD_DIR):
-        subprocess.run(["rclone", "move", DOWNLOAD_DIR, MEGA_REMOTE, "--transfers", "2",
-                        "--delete-empty-src-dirs", *flags], check=False)
+    if os.path.isdir(DOWNLOAD_DIR) and not MEGA_FULL:
+        for root, _, files in os.walk(DOWNLOAD_DIR):
+            for fn in sorted(files):
+                if fn.endswith(".part"):
+                    continue
+                src = os.path.join(root, fn)
+                size = os.path.getsize(src)
+                remote = mega_pick(size)
+                if remote is None:
+                    MEGA_FULL = True
+                    print("  !! ALL Mega accounts are full - add another account to the RCLONE_CONF secret")
+                    break
+                rel = os.path.relpath(src, DOWNLOAD_DIR).replace(os.sep, "/")
+                res = subprocess.run(["rclone", "moveto", src, f"{remote}:{MEGA_FOLDER}/{rel}", *flags])
+                if res.returncode == 0:
+                    _mega_used[remote] += size
+                    if fn.rsplit(".", 1)[-1].lower() in ("mp4", "webm", "mov"):
+                        videos.loc[videos["video_file"] == fn, "mega_account"] = remote
+            if MEGA_FULL:
+                break
+        for root, dirs, _ in os.walk(DOWNLOAD_DIR, topdown=False):   # remove emptied folders
+            for d in dirs:
+                try:
+                    os.rmdir(os.path.join(root, d))
+                except OSError:
+                    pass
     if with_xlsx and os.path.exists(XLSX):
-        subprocess.run(["rclone", "copyto", XLSX, f"{MEGA_REMOTE}/{os.path.basename(XLSX)}", *flags],
-                       check=False)
+        save()
+        subprocess.run(["rclone", "copyto", XLSX,
+                        f"{MEGA_REMOTES[0]}:{MEGA_FOLDER}/{os.path.basename(XLSX)}", *flags], check=False)
 
 
 def download_all():
@@ -523,9 +588,14 @@ def download_all():
         need_m = ENRICH_META and not videos.at[idx, "meta_checked"]
         if need_v or need_t or need_m:
             rows.append((idx, need_v, need_t, need_m))
-    print(f"\nAPI/download pass for {len(rows)} videos -> {DOWNLOAD_DIR}/ {('-> ' + MEGA_REMOTE) if MEGA_REMOTE else ''}")
+    print(f"\nAPI/download pass for {len(rows)} videos -> {DOWNLOAD_DIR}/ "
+          f"{('-> ' + ','.join(MEGA_REMOTES)) if MEGA_REMOTES else ''}")
 
     for n, (idx, need_v, need_t, need_m) in enumerate(rows, 1):
+        if MEGA_FULL:
+            print("  stopping downloads: all Mega accounts are full "
+                  "(the rest stays pending in the workbook for the next run)")
+            break
         row = videos.loc[idx]
         vid = row["video_id"]
         cdir = os.path.join(DOWNLOAD_DIR, row["creator_path"].rsplit("/", 1)[-1])
@@ -765,7 +835,7 @@ def run_api(pending, rg):
             videos.loc[len(videos)] = [path, gid, (g.get("title") or "").strip(), desc,
                                        " ".join(sorted(h for h in hashtags if len(h) > 1)),
                                        f"https://www.redgifs.com/watch/{gid}", poster, uploaded,
-                                       "", "", "1"]
+                                       "", "", "1", ""]
             known.add(gid)
             added += 1
         unfreeze()
@@ -876,7 +946,7 @@ async def run_browser(pending):
                 full = await full_thumb(page.context.request, t)
                 videos.loc[len(videos)] = [path, t["id"], title, desc,
                                            tags_from(f"{title} {desc}"),
-                                           watch_url, full, uploaded, "", "", ""]
+                                           watch_url, full, uploaded, "", "", "", ""]
             unfreeze()
 
             total = have + len(todo)
@@ -912,4 +982,7 @@ async def run():
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    if "--push-only" in sys.argv:      # used by the workflow's safety-net step
+        mega_push()
+    else:
+        asyncio.run(run())
