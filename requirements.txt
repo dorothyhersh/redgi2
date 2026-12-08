@@ -1,6 +1,7 @@
-playwright
 pandas
-openpyxl
+requests
+playwright
 beautifulsoup4
 lxml
-requests
+gspread>=6.0
+google-auth
