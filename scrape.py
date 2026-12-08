@@ -37,6 +37,9 @@ VERIFY_FULL_THUMB = os.getenv("VERIFY_FULL_THUMB", "1") == "1"
 DOWNLOAD_VIDEOS = os.getenv("DOWNLOAD_VIDEOS", "1") == "1"    # save the video files
 DOWNLOAD_THUMBS = os.getenv("DOWNLOAD_THUMBS", "1") == "1"    # save the full-size thumbnail images
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")        # downloads/<creator>/<id>.mp4
+# 1 = one sub-folder per creator (redgif/<creator>/<id>.mp4)
+# 0 = everything in ONE flat folder, no sub-folders (redgif/<id>.mp4)
+CREATOR_FOLDERS = os.getenv("CREATOR_FOLDERS", "1") != "0"
 DOWNLOAD_DELAY = float(os.getenv("DOWNLOAD_DELAY") or 1.0)   # seconds between videos
 ENRICH_META = os.getenv("ENRICH_META", "1") == "1"           # fill description + hashtags from the API
 
@@ -548,7 +551,8 @@ def mega_push(with_xlsx=True):
                     MEGA_FULL = True
                     print("  !! ALL Mega accounts are full - add another account to the RCLONE_CONF secret")
                     break
-                rel = os.path.relpath(src, DOWNLOAD_DIR).replace(os.sep, "/")
+                rel = (os.path.relpath(src, DOWNLOAD_DIR).replace(os.sep, "/")
+                       if CREATOR_FOLDERS else fn)          # flat mode: no sub-folders on Mega either
                 res = subprocess.run(["rclone", "moveto", src, f"{remote}:{MEGA_FOLDER}/{rel}", *flags])
                 if res.returncode == 0:
                     _mega_used[remote] += size
@@ -589,6 +593,7 @@ def download_all():
         if need_v or need_t or need_m:
             rows.append((idx, need_v, need_t, need_m))
     print(f"\nAPI/download pass for {len(rows)} videos -> {DOWNLOAD_DIR}/ "
+          f"[{'per-creator folders' if CREATOR_FOLDERS else 'single flat folder'}] "
           f"{('-> ' + ','.join(MEGA_REMOTES)) if MEGA_REMOTES else ''}")
 
     for n, (idx, need_v, need_t, need_m) in enumerate(rows, 1):
@@ -598,7 +603,8 @@ def download_all():
             break
         row = videos.loc[idx]
         vid = row["video_id"]
-        cdir = os.path.join(DOWNLOAD_DIR, row["creator_path"].rsplit("/", 1)[-1])
+        cdir = (os.path.join(DOWNLOAD_DIR, row["creator_path"].rsplit("/", 1)[-1])
+                if CREATOR_FOLDERS else DOWNLOAD_DIR)
         gif = {}
         try:
             if token is None:
