@@ -506,13 +506,18 @@ def mega_push(with_xlsx=True):
 def download_all():
     """For every row still missing something: fetch description/hashtags from the API and
     download the video + thumbnail. Safe to re-run - the workbook records what is done
-    (filenames, meta_checked). Files are uploaded to Mega every few videos."""
+    (filenames, meta_checked). Files are uploaded to Mega every few videos.
+    In seed mode only the seeded creators are processed (single-creator runs)."""
     if not (DOWNLOAD_VIDEOS or DOWNLOAD_THUMBS or ENRICH_META) or videos.empty:
         return
     unfreeze()
     sess, token = _session(), None
+    # seed mode -> restrict downloads to the usernames listed in SEED
+    only = {u.rsplit("/", 1)[-1].lower() for u in paths_from_seed()} if MODE == "seed" else None
     rows = []
     for idx in videos.index:
+        if only and videos.at[idx, "creator_path"].rsplit("/", 1)[-1].lower() not in only:
+            continue
         need_v = DOWNLOAD_VIDEOS and not videos.at[idx, "video_file"]
         need_t = DOWNLOAD_THUMBS and not videos.at[idx, "thumbnail_file"]
         need_m = ENRICH_META and not videos.at[idx, "meta_checked"]
