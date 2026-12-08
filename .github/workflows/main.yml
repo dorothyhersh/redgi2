@@ -63,6 +63,8 @@ jobs:
         if: ${{ inputs.scraper == 'browser' }}
         run: playwright install --with-deps chromium
 
+      # RCLONE_CONF secret holds ONE remote per Mega account: [mega1], [mega2], [mega3] ...
+      # Files go to mega1 first; when it reaches MEGA_LIMIT_GB the next account is used.
       - name: Install rclone and write config from secret
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
@@ -75,8 +77,14 @@ jobs:
           mkdir -p ~/.config/rclone
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
-          echo "MEGA_REMOTE=mega:redgif" >> "$GITHUB_ENV"
-          rclone mkdir mega:redgif
+          REMOTES=$(rclone listremotes | tr -d ':' | paste -sd, -)
+          echo "MEGA_REMOTES=$REMOTES" >> "$GITHUB_ENV"
+          echo "MEGA_FOLDER=redgif" >> "$GITHUB_ENV"
+          echo "MEGA_LIMIT_GB=19.8" >> "$GITHUB_ENV"
+          echo "Mega accounts: $REMOTES"
+          for r in $(echo "$REMOTES" | tr ',' ' '); do
+            rclone mkdir "$r:redgif" || echo "could not create folder on $r"
+          done
 
       - name: Run scraper
         env:
@@ -96,9 +104,8 @@ jobs:
       - name: Final upload to Mega
         if: always()
         run: |
-          if [ -n "$MEGA_REMOTE" ] && command -v rclone >/dev/null; then
-            [ -d downloads ] && rclone move downloads "$MEGA_REMOTE" --transfers 2 --delete-empty-src-dirs --retries 5 || true
-            [ -f foodies_data.xlsx ] && rclone copyto foodies_data.xlsx "$MEGA_REMOTE/foodies_data.xlsx" --retries 5 || true
+          if [ -n "$MEGA_REMOTES" ] && command -v rclone >/dev/null; then
+            python scrape.py --push-only || true
           fi
 
       - name: Upload workbook + debug files
