@@ -8,6 +8,8 @@ import sys
 import time
 import pandas as pd
 import requests
+import gspread
+from google.oauth2.service_account import Credentials
 from urllib.parse import urljoin, urlparse
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
@@ -22,7 +24,7 @@ MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "h
 SEED = [s for s in os.getenv("SEED", "kyliedesire1,petrabanx").split(",") if s.strip()]
 LIST_HTML = os.getenv("LIST_HTML", "creators.html")
 
-TARGET_CREATORS = int(os.getenv("TARGET_CREATORS") or 5)   # total creators in the workbook
+TARGET_CREATORS = int(os.getenv("TARGET_CREATORS") or 5)   # total creators in the sheet
 MAX_VIDEOS = int(os.getenv("MAX_VIDEOS") or 30)            # videos per creator: 1, 30, ... ; 0 = ALL videos
 ALL_VIDEOS = MAX_VIDEOS <= 0
 MAX_STALE = 6 if ALL_VIDEOS else 3   # stop after this many scrolls in a row with nothing new
@@ -43,7 +45,12 @@ CREATOR_FOLDERS = os.getenv("CREATOR_FOLDERS", "1") != "0"
 DOWNLOAD_DELAY = float(os.getenv("DOWNLOAD_DELAY") or 1.0)   # seconds between videos
 ENRICH_META = os.getenv("ENRICH_META", "1") == "1"           # fill description + hashtags from the API
 
-# ---- Mega upload with multiple accounts (rclone remotes) ----
+# ---- Google Sheet (all data lives here; no .xlsx file is created or uploaded anywhere) ----
+SHEET_ID = os.getenv("GSHEET_ID", "1FN1O6JNKlc_dUgDRPckYJAVkZEc3oPdq3b5e6RUnuC0")
+SAVE_EVERY = int(os.getenv("SAVE_EVERY") or 20)     # min seconds between Sheet writes (API write quota)
+SHEET_CHUNK = 2000                                   # rows per write request
+
+# ---- Mega upload with multiple accounts (rclone remotes) - VIDEO/THUMBNAIL FILES ONLY ----
 # MEGA_REMOTES = comma-separated rclone remote names in the order they should be filled,
 # e.g. "mega1,mega2,mega3". Files go to the first account that stays under MEGA_LIMIT_GB;
 # when it is full the next account is used.
@@ -53,7 +60,6 @@ MEGA_LIMIT = int(float(os.getenv("MEGA_LIMIT_GB") or 19.8) * 1024 ** 3)   # swit
 MEGA_FULL = False                                                          # True when every account is full
 
 RG_API = "https://api.redgifs.com/v2"
-XLSX = "foodies_data.xlsx"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -97,15 +103,61 @@ TILE_JS = """els => els.map(e => {
     };
 })"""
 
-# ================= WORKBOOK (resume) =================
-if os.path.exists(XLSX):
-    creators = pd.read_excel(XLSX, "Creators", dtype=str).fillna("")
-    videos = pd.read_excel(XLSX, "Videos", dtype=str).fillna("")
-else:
-    creators = pd.DataFrame(columns=CREATOR_COLS)
-    videos = pd.DataFrame(columns=VIDEO_COLS)
+# ================= GOOGLE SHEET (resume + save) =================
+_SCOPES = ["https://www.googleapis.com/auth/spreadsheets",
+           "https://www.googleapis.com/auth/drive"]
 
-# migrate older workbooks that lack the new column / have a different order
+
+def _open_sheet():
+    raw = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")
+    if not raw.strip():
+        sys.exit("GOOGLE_SERVICE_ACCOUNT_JSON is not set (add it as a GitHub secret)")
+    creds = Credentials.from_service_account_info(json.loads(raw), scopes=_SCOPES)
+    return gspread.authorize(creds).open_by_key(SHEET_ID)
+
+
+SH = _open_sheet()
+
+
+def _retry(fn, *args, **kwargs):
+    """retry on Google API quota errors (429) with a growing pause"""
+    for attempt in range(5):
+        try:
+            return fn(*args, **kwargs)
+        except gspread.exceptions.APIError as e:
+            msg = str(e).lower()
+            if "429" in msg or "quota" in msg or "rate" in msg:
+                wait = 20 * (attempt + 1)
+                print(f"  Google Sheets quota hit, waiting {wait}s")
+                time.sleep(wait)
+                continue
+            raise
+    raise RuntimeError("Google Sheets kept refusing (quota)")
+
+
+def _ws(name, cols):
+    """get the worksheet (tab); create it with a header row if it does not exist"""
+    try:
+        return SH.worksheet(name)
+    except gspread.WorksheetNotFound:
+        ws = SH.add_worksheet(title=name, rows=1000, cols=len(cols))
+        ws.update(values=[cols], range_name="A1", value_input_option="RAW")
+        return ws
+
+
+def _load(name, cols):
+    rows = _retry(_ws(name, cols).get_all_values)
+    if len(rows) <= 1:
+        return pd.DataFrame(columns=cols)
+    width = len(rows[0])
+    body = [r + [""] * (width - len(r)) for r in rows[1:]]
+    return pd.DataFrame(body, columns=rows[0]).fillna("")
+
+
+creators = _load("Creators", CREATOR_COLS)
+videos = _load("Videos", VIDEO_COLS)
+
+# migrate older sheets that lack columns / have a different order
 for col in VIDEO_COLS:
     if col not in videos.columns:
         videos[col] = ""
@@ -118,11 +170,34 @@ creators = creators[CREATOR_COLS]
 creators = creators.astype(object)
 videos = videos.astype(object)
 
+_last_save = 0.0
 
-def save():
-    with pd.ExcelWriter(XLSX, engine="openpyxl") as xw:
-        creators.to_excel(xw, sheet_name="Creators", index=False)
-        videos.to_excel(xw, sheet_name="Videos", index=False)
+
+def _write_ws(name, df, cols):
+    """Overwrite the tab with the DataFrame. Rows only ever grow, so no clear() is needed -
+    the sheet is never empty, even if the run dies halfway through a write."""
+    ws = _ws(name, cols)
+    values = [cols] + df[cols].astype(str).values.tolist()
+    if ws.row_count < len(values):
+        _retry(ws.resize, rows=len(values) + 500)
+    if ws.col_count < len(cols):
+        _retry(ws.resize, cols=len(cols))
+    for start in range(0, len(values), SHEET_CHUNK):
+        chunk = values[start:start + SHEET_CHUNK]
+        _retry(ws.update, values=chunk, range_name=f"A{start + 1}", value_input_option="RAW")
+
+
+def save(force=False):
+    """Write both tabs to the Google Sheet. Throttled (SAVE_EVERY seconds) unless force=True."""
+    global _last_save
+    if not force and time.time() - _last_save < SAVE_EVERY:
+        return
+    try:
+        _write_ws("Creators", creators, CREATOR_COLS)
+        _write_ws("Videos", videos, VIDEO_COLS)
+        _last_save = time.time()
+    except Exception as e:
+        print(f"  !! Google Sheet save failed: {type(e).__name__}: {str(e)[:150]}")
 
 
 def unfreeze():
@@ -163,7 +238,7 @@ def add_creator_paths(paths):
         creators.loc[len(creators)] = [h, h.rsplit("/", 1)[-1], "", "", "", "", "", "", "", "", "pending"]
         added += 1
     unfreeze()
-    save()
+    save(force=True)
     print(f"added {added} new creators; total {len(creators)} (target {TARGET_CREATORS})")
 
 
@@ -502,7 +577,7 @@ def _ext(url, default):
     return os.path.splitext(urlparse(url).path)[1] or default
 
 
-# ---------- Mega: multi-account rotation ----------
+# ---------- Mega: multi-account rotation (video + thumbnail files only) ----------
 _mega_used = {}          # remote -> bytes used (read once via `rclone about`, then tracked locally)
 
 
@@ -529,9 +604,10 @@ def mega_pick(size):
     return None
 
 
-def mega_push(with_xlsx=True):
-    """Upload downloaded files one by one, moving to the next Mega account when one is full.
-    Records the account of each video in the workbook (column mega_account)."""
+def mega_push():
+    """Upload downloaded video/thumbnail files one by one, moving to the next Mega account
+    when one is full. Records the account of each video in the Google Sheet (column mega_account).
+    The data itself lives only in the Google Sheet - no spreadsheet file is ever sent to Mega."""
     global MEGA_FULL
     if not MEGA_REMOTES:
         return
@@ -566,15 +642,12 @@ def mega_push(with_xlsx=True):
                     os.rmdir(os.path.join(root, d))
                 except OSError:
                     pass
-    if with_xlsx and os.path.exists(XLSX):
-        save()
-        subprocess.run(["rclone", "copyto", XLSX,
-                        f"{MEGA_REMOTES[0]}:{MEGA_FOLDER}/{os.path.basename(XLSX)}", *flags], check=False)
+    save()        # record mega_account values in the Google Sheet (throttled; final force-save is in run())
 
 
 def download_all():
     """For every row still missing something: fetch description/hashtags from the API and
-    download the video + thumbnail. Safe to re-run - the workbook records what is done
+    download the video + thumbnail. Safe to re-run - the Google Sheet records what is done
     (filenames, meta_checked). Files are uploaded to Mega every few videos.
     In seed mode only the seeded creators are processed (single-creator runs)."""
     if not (DOWNLOAD_VIDEOS or DOWNLOAD_THUMBS or ENRICH_META) or videos.empty:
@@ -599,7 +672,7 @@ def download_all():
     for n, (idx, need_v, need_t, need_m) in enumerate(rows, 1):
         if MEGA_FULL:
             print("  stopping downloads: all Mega accounts are full "
-                  "(the rest stays pending in the workbook for the next run)")
+                  "(the rest stays pending in the Google Sheet for the next run)")
             break
         row = videos.loc[idx]
         vid = row["video_id"]
@@ -655,7 +728,7 @@ def download_all():
             mega_push()
             print(f"  processed {n}/{len(rows)}")
         time.sleep(DOWNLOAD_DELAY)
-    save()
+    save(force=True)
     mega_push()
 
 
@@ -965,30 +1038,34 @@ async def run_browser(pending):
 
 async def run():
     global creators, videos
-    if RESET_STATUS:
-        creators["status"] = "pending"
-        save()
+    try:
+        if RESET_STATUS:
+            creators["status"] = "pending"
+            save(force=True)
 
-    if SCRAPER == "api":
-        rg = RG()
-        await asyncio.to_thread(get_creator_paths_api, rg)
-        pending = compute_pending()
-        await asyncio.to_thread(run_api, pending, rg)
-    else:
-        await get_creator_paths()
-        pending = compute_pending()
-        await run_browser(pending)
+        if SCRAPER == "api":
+            rg = RG()
+            await asyncio.to_thread(get_creator_paths_api, rg)
+            pending = compute_pending()
+            await asyncio.to_thread(run_api, pending, rg)
+        else:
+            await get_creator_paths()
+            pending = compute_pending()
+            await run_browser(pending)
 
-    await asyncio.to_thread(download_all)
-    await asyncio.to_thread(mega_push)
+        await asyncio.to_thread(download_all)
+        await asyncio.to_thread(mega_push)
 
-    print("\nfinished. creators:", len(creators), "| videos:", len(videos))
-    if len(videos):
-        print(videos.groupby("creator_path").size())
+        print("\nfinished. creators:", len(creators), "| videos:", len(videos))
+        if len(videos):
+            print(videos.groupby("creator_path").size())
+    finally:
+        save(force=True)          # always leave the Google Sheet fully up to date, even after a crash
 
 
 if __name__ == "__main__":
     if "--push-only" in sys.argv:      # used by the workflow's safety-net step
         mega_push()
+        save(force=True)
     else:
         asyncio.run(run())
