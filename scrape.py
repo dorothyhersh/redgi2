@@ -700,6 +700,7 @@ def download_all():
     download the video + thumbnail. Safe to re-run - the Google Sheet records what is done
     (filenames, meta_checked). Files are uploaded to Mega every few videos.
     In seed mode only the seeded creators are processed (single-creator runs)."""
+    global PROGRESS
     if not (DOWNLOAD_VIDEOS or DOWNLOAD_THUMBS or ENRICH_META) or videos.empty:
         return
     unfreeze()
@@ -913,28 +914,57 @@ def api_profile(rg, username, search_users=None):
     return _profile_from({}, username)
 
 
-def api_user_gifs(rg, username, limit, start_page=1):
-    """newest first; limit=None -> every page. returns (gifs, users-from-first-page, complete).
-    On a persistent API error the gifs fetched so far are KEPT (complete=False)."""
-    out, users, page = [], [], start_page
-    while True:
-        try:
-            data = rg.get(f"/users/{username}/search", page=page, count=80, order="recent", type="g")
-        except Exception as e:
-            if page == start_page:
-                raise
-            print(f"  {username}: stopped at page {page} ({str(e)[:80]}) - keeping {len(out)} gifs, resuming next run")
-            return out, users, False
-        gifs = data.get("gifs") or []
-        if page == start_page:
-            users = data.get("users") or []
-        out += gifs
-        pages = data.get("pages") or 1
-        print(f"  {username}: page {page}/{pages} -> {len(out)} gifs")
-        if not gifs or page >= pages or (limit and len(out) >= limit):
+LIST_ORDERS = ["recent", "oldest", "top", "trending", "best", "latest"]   # each one reaches max 8000 videos
+MAX_API_PAGE = 100
+
+
+def api_user_gifs(rg, username, limit):
+    """Newest first; limit=None -> everything the API will give.
+    RedGifs refuses pages past 100 (8000 videos) per ordering, so for bigger creators the
+    listing is repeated with other orderings (oldest first, top, ...) and merged by id.
+    returns (gifs, users-from-first-page, complete). complete=False after a transient API error
+    (the gifs fetched so far are KEPT)."""
+    out, seen, users, total = [], set(), [], None
+    for order in LIST_ORDERS:
+        page, got_new = 1, 0
+        while True:
+            try:
+                data = rg.get(f"/users/{username}/search", page=page, count=80, order=order, type="g")
+            except Exception as e:
+                msg = str(e)
+                if "HTTP 400" in msg or "BadPageNumber" in msg:     # order not supported / page cap reached
+                    break
+                if not out:
+                    raise
+                print(f"  {username}: stopped ({msg[:80]}) - keeping {len(out)} gifs, resuming next run")
+                return (out[:limit] if limit else out), users, False
+            gifs = data.get("gifs") or []
+            if not users:
+                users = data.get("users") or []
+            if total is None:
+                total = data.get("total")
+            for g in gifs:
+                if g.get("id") and g["id"] not in seen:
+                    seen.add(g["id"])
+                    out.append(g)
+                    got_new += 1
+            pages = data.get("pages") or 1
+            print(f"  {username}: [{order}] page {page}/{pages} -> {len(out)} unique gifs")
+            if (not gifs or page >= pages or page >= MAX_API_PAGE or (limit and len(out) >= limit)
+                    or (total is not None and len(out) >= int(total))):
+                break
+            page += 1
+            time.sleep(0.5)
+        if limit and len(out) >= limit:
             break
-        page += 1
-        time.sleep(0.5)
+        if total is not None and len(out) >= int(total):
+            break                                   # got everything
+        if order == "recent" and (total is None or int(total) <= MAX_API_PAGE * 80):
+            break                                   # one ordering covers the whole creator
+        if got_new == 0 and order != "recent":
+            continue
+    if total is not None and len(out) < int(total) and not limit:
+        print(f"  {username}: API only exposes {len(out)} of {total} videos")
     return (out[:limit] if limit else out), users, True
 
 
@@ -950,10 +980,8 @@ def run_api(pending, rg):
 
         have = int((videos["creator_path"] == path).sum())
         want = None if ALL_VIDEOS else MAX_VIDEOS
-        # resume a half-listed creator near where it stopped (newest-first pages of 80)
-        start = have // 80 + 1 if (ALL_VIDEOS and have and creators.at[i, "status"] == "partial") else 1
         try:
-            gifs, users, complete = api_user_gifs(rg, username, None if want is None else want + have, start)
+            gifs, users, complete = api_user_gifs(rg, username, None if want is None else want + have)
         except Exception as e:
             msg = str(e)
             print("  gif list failed:", msg[:150])
