@@ -20,7 +20,9 @@ LIST_URL = BASE + os.getenv("LIST_PATH", "/creators")
 
 SCRAPER = os.getenv("SCRAPER", "api")                 # "api" (RedGifs API, default) | "browser" (Playwright)
 CREATOR_ORDER = os.getenv("CREATOR_ORDER", "best")    # api discover order: best | latest | ...
-MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "html"
+MODE = os.getenv("MODE", "discover")                  # "discover" | "seed" | "add" | "html"
+# add  = put the SEED usernames in the queue, then continue EVERYTHING that is still pending
+# seed = only process the SEED usernames
 SEED = [s for s in os.getenv("SEED", "kyliedesire1,petrabanx").split(",") if s.strip()]
 LIST_HTML = os.getenv("LIST_HTML", "creators.html")
 
@@ -58,6 +60,30 @@ MEGA_REMOTES = [r.strip().rstrip(":") for r in os.getenv("MEGA_REMOTES", "").spl
 MEGA_FOLDER = os.getenv("MEGA_FOLDER", "redgif")
 MEGA_LIMIT = int(float(os.getenv("MEGA_LIMIT_GB") or 19.8) * 1024 ** 3)   # switch account at this usage
 MEGA_FULL = False                                                          # True when every account is full
+MEGA_MIN_FREE = int(float(os.getenv("MEGA_MIN_FREE_GB") or 0.2) * 1024 ** 3)   # below this = account counts as full
+
+# ---- GitHub time limit: a job may run 360 min max. Stop starting new work at RUN_MINUTES and
+# ---- let the workflow start a follow-up run (unless Mega storage is full).
+RUN_MINUTES = float(os.getenv("RUN_MINUTES") or 345)
+START_TIME = time.time()
+DEADLINE_HIT = False
+RETRY_LATER = False      # a creator could not be fetched completely (rate limit etc.) -> follow-up run
+PROGRESS = 0             # new videos listed + files downloaded in this run (guards against endless chains)
+
+
+def time_up():
+    global DEADLINE_HIT
+    if time.time() - START_TIME > RUN_MINUTES * 60:
+        DEADLINE_HIT = True
+    return DEADLINE_HIT
+
+
+def write_output(key, value):
+    """tell the workflow whether a follow-up run is needed (GitHub step output)"""
+    path = os.getenv("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{key}={value}\n")
 
 RG_API = "https://api.redgifs.com/v2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -230,7 +256,7 @@ def add_creator_paths(paths):
     known = set(creators["creator_path"])
     added = 0
     for h in paths:
-        if MODE != "seed" and len(creators) >= TARGET_CREATORS:
+        if MODE not in ("seed", "add") and len(creators) >= TARGET_CREATORS:
             break
         if not h or not h.startswith("/users/") or h in known:
             continue
@@ -429,7 +455,7 @@ def paths_from_seed():
 
 async def get_creator_paths():
     need = TARGET_CREATORS - len(creators)
-    if MODE != "seed" and need <= 0:
+    if MODE not in ("seed", "add") and need <= 0:
         print("creator target already met")
         return
     if MODE == "discover":
@@ -645,6 +671,30 @@ def mega_push():
     save()        # record mega_account values in the Google Sheet (throttled; final force-save is in run())
 
 
+def mega_all_full():
+    """True when every Mega account is (almost) full - checked once at the start of a run"""
+    return bool(MEGA_REMOTES) and bool(shutil.which("rclone")) and mega_pick(MEGA_MIN_FREE) is None
+
+
+def revert_leftovers():
+    """Files still on the runner were NOT uploaded to Mega (storage full / upload failed).
+    Clear their names in the Google Sheet so the next run downloads them again."""
+    if not MEGA_REMOTES or not os.path.isdir(DOWNLOAD_DIR):
+        return
+    n = 0
+    for root, _, files in os.walk(DOWNLOAD_DIR):
+        for fn in files:
+            if fn.endswith(".part"):
+                continue
+            if "-poster" in fn:
+                videos.loc[videos["thumbnail_file"] == fn, "thumbnail_file"] = ""
+            elif fn.rsplit(".", 1)[-1].lower() in ("mp4", "webm", "mov"):
+                videos.loc[videos["video_file"] == fn, "video_file"] = ""
+            n += 1
+    if n:
+        print(f"  {n} files were not uploaded to Mega -> marked as pending again in the Google Sheet")
+
+
 def download_all():
     """For every row still missing something: fetch description/hashtags from the API and
     download the video + thumbnail. Safe to re-run - the Google Sheet records what is done
@@ -673,6 +723,9 @@ def download_all():
         if MEGA_FULL:
             print("  stopping downloads: all Mega accounts are full "
                   "(the rest stays pending in the Google Sheet for the next run)")
+            break
+        if time_up():
+            print("  time budget reached - stopping downloads (rest continues in the next run)")
             break
         row = videos.loc[idx]
         vid = row["video_id"]
@@ -723,6 +776,8 @@ def download_all():
                 except Exception as e:
                     print(f"  [{n}/{len(rows)}] {vid}: thumbnail failed ({str(e)[:80]})")
 
+        if videos.at[idx, "video_file"] or videos.at[idx, "thumbnail_file"]:
+            PROGRESS += 1
         if n % 10 == 0 or n == len(rows):
             save()
             mega_push()
@@ -741,7 +796,7 @@ class RG:
 
     def get(self, path, **params):
         last = None
-        for attempt in range(4):
+        for attempt in range(8):
             if not self.token:
                 self.token = _api_token(self.s)
             url = path if path.startswith("http") else f"{RG_API}{path}"
@@ -751,7 +806,13 @@ class RG:
                 self.token = None
                 continue
             if r.status_code == 429:
-                time.sleep(10 * (attempt + 1))
+                try:
+                    wait = int(r.headers.get("Retry-After", ""))
+                except ValueError:
+                    wait = 0
+                wait = min(max(wait, 15 * (attempt + 1)), 180)
+                print(f"  rate limited (429) - waiting {wait}s")
+                time.sleep(wait)
                 continue
             if r.status_code >= 400:
                 last = f"HTTP {r.status_code}: {r.text[:150]}"
@@ -792,7 +853,7 @@ def api_discover(rg, need):
 
 def get_creator_paths_api(rg):
     need = TARGET_CREATORS - len(creators)
-    if MODE != "seed" and need <= 0:
+    if MODE not in ("seed", "add") and need <= 0:
         print("creator target already met")
         return
     if MODE == "discover":
@@ -852,13 +913,20 @@ def api_profile(rg, username, search_users=None):
     return _profile_from({}, username)
 
 
-def api_user_gifs(rg, username, limit):
-    """newest first; limit=None -> every page. returns (gifs, users-list-from-first-page)"""
-    out, users, page = [], [], 1
+def api_user_gifs(rg, username, limit, start_page=1):
+    """newest first; limit=None -> every page. returns (gifs, users-from-first-page, complete).
+    On a persistent API error the gifs fetched so far are KEPT (complete=False)."""
+    out, users, page = [], [], start_page
     while True:
-        data = rg.get(f"/users/{username}/search", page=page, count=80, order="recent", type="g")
+        try:
+            data = rg.get(f"/users/{username}/search", page=page, count=80, order="recent", type="g")
+        except Exception as e:
+            if page == start_page:
+                raise
+            print(f"  {username}: stopped at page {page} ({str(e)[:80]}) - keeping {len(out)} gifs, resuming next run")
+            return out, users, False
         gifs = data.get("gifs") or []
-        if page == 1:
+        if page == start_page:
             users = data.get("users") or []
         out += gifs
         pages = data.get("pages") or 1
@@ -867,27 +935,36 @@ def api_user_gifs(rg, username, limit):
             break
         page += 1
         time.sleep(0.5)
-    return (out[:limit] if limit else out), users
+    return (out[:limit] if limit else out), users, True
 
 
 def run_api(pending, rg):
-    global videos
+    global videos, RETRY_LATER, PROGRESS
     for path in pending:
+        if time_up():
+            print("  time budget reached - remaining creators continue in the next run")
+            break
         username = path.rsplit("/", 1)[-1]
         print("->", path)
         i = creators.index[creators.creator_path == path][0]
 
         have = int((videos["creator_path"] == path).sum())
         want = None if ALL_VIDEOS else MAX_VIDEOS
+        # resume a half-listed creator near where it stopped (newest-first pages of 80)
+        start = have // 80 + 1 if (ALL_VIDEOS and have and creators.at[i, "status"] == "partial") else 1
         try:
-            gifs, users = api_user_gifs(rg, username, None if want is None else want + have)
+            gifs, users, complete = api_user_gifs(rg, username, None if want is None else want + have, start)
         except Exception as e:
             msg = str(e)
             print("  gif list failed:", msg[:150])
             if "404" in msg:                       # creator no longer exists
                 creators.at[i, "status"] = "missing"
                 save()
+            else:
+                RETRY_LATER = True                 # rate limit etc. -> try again in a follow-up run
             continue
+        if not complete:
+            RETRY_LATER = True
 
         profile = api_profile(rg, username, users)
         for k, v in profile.items():
@@ -918,11 +995,12 @@ def run_api(pending, rg):
             known.add(gid)
             added += 1
         unfreeze()
+        PROGRESS += added
 
         total = have + added
         expected = target_for(post_total(profile))
-        exhausted = want is None or len(gifs) < want + have      # API had no more videos to give
-        creators.at[i, "status"] = "done" if (expected is None or total >= expected or exhausted) else "partial"
+        exhausted = complete and (want is None or len(gifs) < want + have)   # API had no more videos to give
+        creators.at[i, "status"] = ("done" if (expected is None or total >= expected or exhausted) else "partial") if complete else "partial"
         save()
         print(f"  {creators.at[i, 'status']}: {total} videos (posts on profile: {profile['post_count'] or '?'})")
 
@@ -961,6 +1039,9 @@ async def run_browser(pending):
     async with async_playwright() as p:
         b, page = await new_page(p)
         for path in pending:
+            if time_up():
+                print("  time budget reached - remaining creators continue in the next run")
+                break
             print("->", path)
             i = creators.index[creators.creator_path == path][0]
             collected, profile, all_tiles = {}, None, {}
@@ -1037,8 +1118,15 @@ async def run_browser(pending):
 
 
 async def run():
-    global creators, videos
+    global creators, videos, MEGA_FULL
     try:
+        if mega_all_full():
+            MEGA_FULL = True
+            print("All Mega accounts are full - nothing to do. Add another account to the RCLONE_CONF secret "
+                  "(and/or new usernames) and re-run the workflow manually; it resumes from the Google Sheet.")
+            write_output("continue", "false")
+            return
+
         if RESET_STATUS:
             creators["status"] = "pending"
             save(force=True)
@@ -1059,13 +1147,29 @@ async def run():
         print("\nfinished. creators:", len(creators), "| videos:", len(videos))
         if len(videos):
             print(videos.groupby("creator_path").size())
+
+        # follow-up run only when time ran out with work left AND Mega still has room
+        # (a rate-limited creator also needs a follow-up, but only if this run made progress -> no endless loop)
+        more = (DEADLINE_HIT or (RETRY_LATER and PROGRESS > 0)) and not MEGA_FULL
+        if RETRY_LATER and PROGRESS == 0 and not DEADLINE_HIT:
+            print("API kept failing and nothing new was done -> stopping (re-run manually later)")
+        if more and RETRY_LATER and not DEADLINE_HIT:
+            print("  cooling down 5 min before the follow-up run")
+            time.sleep(300)
+        write_output("continue", "true" if more else "false")
+        if more:
+            print("work left -> the workflow will start a follow-up run")
+        elif MEGA_FULL:
+            print("Mega is full -> stopping. Add accounts / usernames and re-run manually.")
     finally:
+        revert_leftovers()
         save(force=True)          # always leave the Google Sheet fully up to date, even after a crash
 
 
 if __name__ == "__main__":
     if "--push-only" in sys.argv:      # used by the workflow's safety-net step
         mega_push()
+        revert_leftovers()
         save(force=True)
     else:
         asyncio.run(run())
