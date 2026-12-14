@@ -21,7 +21,7 @@ on:
         description: "New usernames, comma-separated (blank = just continue)"
         default: ""
       target_creators:
-        description: "Creators in the Google Sheet (discover/html mode)"
+        description: "Creators in the .xlsx file (discover/html mode)"
         default: "5"
       max_videos:
         description: "Videos per creator (0 = ALL videos)"
@@ -35,6 +35,9 @@ on:
       creator_folders:
         description: "1 = sub-folder per creator, 0 = one flat folder"
         default: "1"
+      clean_folders:
+        description: "Mega folders to delete from every account before the run (comma-separated)"
+        default: "redgifm"
       reset_status:
         description: "Revisit creators already marked done (1 = yes)"
         default: "0"
@@ -89,15 +92,31 @@ jobs:
           echo "MEGA_FOLDER=redgif" >> "$GITHUB_ENV"
           echo "MEGA_LIMIT_GB=19.8" >> "$GITHUB_ENV"
           echo "Mega accounts: $REMOTES"
-          for r in $(echo "$REMOTES" | tr ',' ' '); do
-            rclone mkdir "$r:redgif" || echo "could not create folder on $r"
-          done
 
+      # carry the data over from the previous run; if this fails the run stops (no data is overwritten)
+      - name: Restore redgif_data.xlsx from the previous run
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=redgif-data&per_page=100" \
+                 --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .id // empty')
+          if [ -n "$ID" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > "$RUNNER_TEMP/data.zip"
+            unzip -o "$RUNNER_TEMP/data.zip" redgif_data.xlsx
+          elif [ -f redgif_data.xlsx ]; then
+            echo "Using redgif_data.xlsx from the repository"
+          else
+            echo "No earlier data - starting a new file"
+          fi
+
+      # the script first cleans every Mega account, then scrapes, downloads and uploads
       - name: Run scraper
         id: scrape
         timeout-minutes: 348
         env:
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          CLEAN_FOLDERS: ${{ inputs.clean_folders }}
           SCRAPER: ${{ inputs.scraper }}
           BASE_URL: ${{ inputs.base_url }}
           LIST_PATH: ${{ inputs.list_path }}
@@ -115,18 +134,28 @@ jobs:
           python scrape.py
 
       - name: Final upload to Mega
-        if: always()
+        if: always() && steps.restore.outcome == 'success'
         timeout-minutes: 8
         env:
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           CREATOR_FOLDERS: ${{ inputs.creator_folders }}
         run: |
           if [ -n "$MEGA_REMOTES" ] && command -v rclone >/dev/null; then
             python scrape.py --push-only || true
           fi
 
+      - name: Upload redgif_data.xlsx (download it from the run page)
+        id: data
+        if: always() && steps.restore.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: redgif-data
+          path: redgif_data.xlsx
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
       - name: Start follow-up run if work is left
-        if: ${{ !cancelled() }}      # cancelling a run by hand also stops the chain
+        if: ${{ !cancelled() && steps.data.outcome != 'failure' }}      # cancelling a run by hand also stops the chain
         env:
           GH_TOKEN: ${{ github.token }}
           INPUTS: ${{ toJSON(inputs) }}
