@@ -8,6 +8,11 @@ on:
       mode:
         description: "add (new usernames + all known) | discover | seed"
         default: "add"
+      data_mode:
+        description: "append = keep old .xlsx + add new | fresh = delete old .xlsx, new data only"
+        type: choice
+        options: ["append", "fresh"]
+        default: "append"
       seed:
         description: "New usernames, comma-separated (blank = just continue)"
         default: ""
@@ -103,6 +108,7 @@ jobs:
         env:
           CLEAN_FOLDERS: ${{ inputs.clean_folders }}
           MODE: ${{ inputs.mode }}
+          DATA_MODE: ${{ inputs.data_mode }}
           SEED: ${{ inputs.seed }}
           TARGET_CREATORS: ${{ inputs.target_creators }}
           MAX_VIDEOS: ${{ inputs.max_videos }}
@@ -142,7 +148,7 @@ jobs:
           ELAPSED=$(( ($(date +%s) - JOB_START) / 60 ))
           # "true" from the script, or the scraper was cut off by the time limit
           if [ "$CONTINUE" = "true" ] || { [ -z "$CONTINUE" ] && [ "$ELAPSED" -ge 345 ]; }; then
-            echo "$INPUTS" |
+            echo "$INPUTS" | jq '.data_mode = "append"' |
               gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
           else
             echo "No follow-up run needed"
