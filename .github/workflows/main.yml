@@ -5,42 +5,31 @@ name: scrape
 on:
   workflow_dispatch:
     inputs:
-      scraper:
-        description: "api (RedGifs API, recommended) | browser (Playwright)"
-        default: "api"
-      base_url:
-        description: "Base URL"
-        default: "https://www.redgifs.com/explore"
-      list_path:
-        description: "Creators list path (appended to base URL)"
-        default: "/creators"
       mode:
-        description: "add (new usernames + all pending) | discover | seed | html"
+        description: "add (new usernames + all known) | discover | seed"
         default: "add"
       seed:
         description: "New usernames, comma-separated (blank = just continue)"
         default: ""
       target_creators:
-        description: "Creators in the .xlsx file (discover/html mode)"
+        description: "Number of creators (discover mode)"
         default: "5"
       max_videos:
         description: "Videos per creator (0 = ALL videos)"
         default: "0"
       download_videos:
-        description: "Download video files (1 = yes, 0 = no)"
+        description: "Scrape + download VIDEOS"
+        type: choice
+        options: ["1", "0"]
         default: "1"
       download_thumbs:
-        description: "Download thumbnail images (1 = yes, 0 = no)"
-        default: "1"
-      creator_folders:
-        description: "1 = sub-folder per creator, 0 = one flat folder"
+        description: "Scrape + download THUMBNAIL IMAGES (0 = videos only)"
+        type: choice
+        options: ["1", "0"]
         default: "1"
       clean_folders:
         description: "Mega folders to delete from every account before the run (comma-separated)"
         default: "redgifm"
-      reset_status:
-        description: "Revisit creators already marked done (1 = yes)"
-        default: "0"
 
 permissions:
   contents: read
@@ -69,10 +58,6 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
-
-      - name: Install Chromium (browser scraper only)
-        if: ${{ inputs.scraper == 'browser' }}
-        run: playwright install --with-deps chromium
 
       # RCLONE_CONF secret holds ONE remote per Mega account: [mega1], [mega2], [mega3] ...
       - name: Install rclone and write config from secret
@@ -117,17 +102,12 @@ jobs:
         timeout-minutes: 348
         env:
           CLEAN_FOLDERS: ${{ inputs.clean_folders }}
-          SCRAPER: ${{ inputs.scraper }}
-          BASE_URL: ${{ inputs.base_url }}
-          LIST_PATH: ${{ inputs.list_path }}
           MODE: ${{ inputs.mode }}
           SEED: ${{ inputs.seed }}
           TARGET_CREATORS: ${{ inputs.target_creators }}
           MAX_VIDEOS: ${{ inputs.max_videos }}
-          RESET_STATUS: ${{ inputs.reset_status }}
           DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
           DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
-          CREATOR_FOLDERS: ${{ inputs.creator_folders }}
         run: |
           # stop new work at minute 345 of the JOB (setup time included)
           export RUN_MINUTES=$(( 345 - ($(date +%s) - JOB_START) / 60 ))
@@ -136,8 +116,6 @@ jobs:
       - name: Final upload to Mega
         if: always() && steps.restore.outcome == 'success'
         timeout-minutes: 8
-        env:
-          CREATOR_FOLDERS: ${{ inputs.creator_folders }}
         run: |
           if [ -n "$MEGA_REMOTES" ] && command -v rclone >/dev/null; then
             python scrape.py --push-only || true
@@ -164,18 +142,8 @@ jobs:
           ELAPSED=$(( ($(date +%s) - JOB_START) / 60 ))
           # "true" from the script, or the scraper was cut off by the time limit
           if [ "$CONTINUE" = "true" ] || { [ -z "$CONTINUE" ] && [ "$ELAPSED" -ge 345 ]; }; then
-            echo "$INPUTS" | jq '.reset_status = "0"' |
+            echo "$INPUTS" |
               gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
           else
             echo "No follow-up run needed"
           fi
-
-      - name: Upload debug files
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-files
-          path: |
-            debug_*.png
-            debug_*.html
-          if-no-files-found: ignore
