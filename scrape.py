@@ -27,6 +27,7 @@ UPLOAD_TRANSFERS = max(1, int(os.getenv("UPLOAD_TRANSFERS") or 4))
 BATCH = max(1, int(os.getenv("BATCH") or 40))              # videos downloaded before each upload
 
 DATA_FILE = os.getenv("DATA_FILE", "redgif_data.xlsx")
+FRESH = os.getenv("DATA_MODE", "append") == "fresh"     # fresh = ignore the old .xlsx, start an empty one
 SHEET = "Videos"
 COLS = ["File Name", "Caption", "Hashtags", "creator_path", "video_id", "mega_account", "Status"]
 # one row per file (video and image). Empty mega_account = not uploaded yet. Status is for you.
@@ -561,7 +562,10 @@ def list_videos(rg):
 
 def run():
     global MEGA_FULL
-    load()
+    if FRESH:
+        print("DATA_MODE = fresh: the old .xlsx is ignored and will be replaced")
+    else:
+        load()
     backfill()
     try:
         mega_cleanup()          # first of all: delete CLEAN_FOLDERS, empty trash
