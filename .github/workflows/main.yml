@@ -124,6 +124,7 @@ jobs:
           DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
           RESET_HISTORY: ${{ inputs.reset_history }}
           CHAIN: ${{ inputs.chain }}
+          API_GAP: "2"      # seconds between RedGifs API requests; raise to 3 if 429 keeps appearing
         run: |
           # stop new work at minute 325 of the JOB (setup time included); GitHub kills the job at 360
           export RUN_MINUTES=$(( 325 - ($(date +%s) - JOB_START) / 60 ))
