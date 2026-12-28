@@ -25,9 +25,9 @@ MAX_VIDEOS = int(os.getenv("MAX_VIDEOS") or 0)             # videos per creator,
 DOWNLOAD_VIDEOS = os.getenv("DOWNLOAD_VIDEOS", "1") == "1"
 DOWNLOAD_THUMBS = os.getenv("DOWNLOAD_THUMBS", "1") == "1"
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")
-DOWNLOAD_DELAY = float(os.getenv("DOWNLOAD_DELAY") or 0.5)
-DOWNLOAD_WORKERS = max(1, int(os.getenv("DOWNLOAD_WORKERS") or 4))
-UPLOAD_TRANSFERS = max(1, int(os.getenv("UPLOAD_TRANSFERS") or 4))
+DOWNLOAD_DELAY = float(os.getenv("DOWNLOAD_DELAY") or 0.1)
+DOWNLOAD_WORKERS = max(1, int(os.getenv("DOWNLOAD_WORKERS") or 8))
+UPLOAD_TRANSFERS = max(1, int(os.getenv("UPLOAD_TRANSFERS") or 6))
 BATCH = max(1, int(os.getenv("BATCH") or 40))              # videos downloaded before each upload
 
 DATA_FILE = os.getenv("DATA_FILE", "redgif_data.xlsx")
@@ -62,6 +62,11 @@ def write_output(key, value):
     if path:
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"{key}={value}\n")
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)     # show every line in the Actions log at once
+except AttributeError:
+    pass
 
 RG_API = "https://api.redgifs.com/v2"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -179,6 +184,42 @@ def known_paths():
     return list(dict.fromkeys(r["creator_path"] for r in rows if r["creator_path"]))
 
 
+class Pace:
+    """one shared speed limit for every API call: slows down after a 429, speeds up again when calm"""
+    def __init__(self, gap=1.0):
+        self.min_gap = self.gap = gap
+        self.next = 0.0
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.time()
+            start = max(now, self.next)
+            self.next = start + self.gap
+        time.sleep(start - now)
+
+    def ok(self):
+        with self.lock:
+            self.gap = max(self.min_gap, self.gap * 0.98)
+
+    def limited(self, seconds):
+        with self.lock:
+            self.gap = min(self.gap * 1.5, 5.0)
+            self.next = max(self.next, time.time() + seconds)    # every thread pauses
+
+
+PACE = Pace(float(os.getenv("API_GAP") or 1.0))
+URLS = {}                # video id -> file links already received with a creator's video list
+
+
+def retry_after(r, attempt):
+    try:
+        wait = int(r.headers.get("Retry-After", ""))
+    except ValueError:
+        wait = 0
+    return min(max(wait, 15 * (attempt + 1)), 180)
+
+
 def _session():
     sess = requests.Session()
     sess.headers.update({"User-Agent": UA,
@@ -195,19 +236,21 @@ def _api_token(sess):
 
 def _api_gif(sess, token, vid):
     """returns (gif dict, token) - refreshes the token once if it expired"""
-    for attempt in range(3):
+    for attempt in range(6):
+        PACE.wait()
         r = sess.get(f"{RG_API}/gifs/{vid.lower()}",
                      headers={"Authorization": f"Bearer {token}"}, timeout=30)
         if r.status_code == 401:
             token = _api_token(sess)
             continue
         if r.status_code == 429:
-            time.sleep(10 * (attempt + 1))
+            PACE.limited(retry_after(r, attempt))
             continue
         if r.status_code >= 500:                  # temporary server error
             time.sleep(3 * (attempt + 1))
             continue
         r.raise_for_status()
+        PACE.ok()
         return r.json()["gif"], token
     raise RuntimeError("API kept failing (401/429/5xx)")
 
@@ -338,20 +381,21 @@ def organise_mega():
             row["mega_account"] = where[row["File Name"]]
 
 
-def mega_push():
+def mega_push(folder=None):
     """Upload the downloaded files into MEGA_FOLDER (rclone creates it only if it is missing),
     one rclone call per account. A video and its image go to the same account."""
     global MEGA_FULL
-    if not MEGA_REMOTES or MEGA_FULL or not os.path.isdir(DOWNLOAD_DIR):
+    folder = folder or DOWNLOAD_DIR
+    if not MEGA_REMOTES or MEGA_FULL or not os.path.isdir(folder):
         return
     if not shutil.which("rclone"):
         print("  rclone is not installed - skipping upload")
         return
     groups = {}
-    for name in os.listdir(DOWNLOAD_DIR):
-        if not name.endswith(".part"):
+    for name in os.listdir(folder):
+        if not name.endswith(".part") and os.path.isfile(os.path.join(folder, name)):
             key = os.path.splitext(name)[0].removesuffix("-poster")
-            groups.setdefault(key, []).append((name, os.path.getsize(os.path.join(DOWNLOAD_DIR, name))))
+            groups.setdefault(key, []).append((name, os.path.getsize(os.path.join(folder, name))))
 
     plan = {}
     for key in sorted(groups):
@@ -365,16 +409,21 @@ def mega_push():
         plan.setdefault(remote, []).extend(groups[key])
 
     for remote, items in plan.items():
-        listing = DOWNLOAD_DIR.rstrip("/") + ".files.txt"
+        listing = folder.rstrip("/") + ".files.txt"
         with open(listing, "w", encoding="utf-8") as f:
             f.write("".join(name + "\n" for name, _ in items))
-        subprocess.run(["rclone", "move", DOWNLOAD_DIR, f"{remote}:{MEGA_FOLDER}",
-                        "--files-from-raw", listing, "--transfers", str(UPLOAD_TRANSFERS),
-                        "--retries", "5", "--low-level-retries", "10"])
+        try:
+            subprocess.run(["rclone", "move", folder, f"{remote}:{MEGA_FOLDER}",
+                            "--files-from-raw", listing, "--transfers", str(UPLOAD_TRANSFERS),
+                            "--retries", "5", "--low-level-retries", "10",
+                            "--stats", "60s", "--stats-one-line", "--stats-log-level", "NOTICE"],
+                           timeout=1800)
+        except subprocess.TimeoutExpired:
+            print(f"  !! upload to {remote} took over 30 minutes - stopped, retried later")
         os.remove(listing)
         done = set()
         for name, size in items:                        # gone from the runner = uploaded
-            if os.path.exists(os.path.join(DOWNLOAD_DIR, name)):
+            if os.path.exists(os.path.join(folder, name)):
                 _mega_used[remote] -= size
             else:
                 done.add(name)
@@ -405,51 +454,92 @@ def download_all():
     jobs = list(todo.items())
     print(f"\n{len(jobs)} videos to download -> {MEGA_FOLDER}/")
     local = threading.local()
+    owner = {vid: p[0]["creator_path"].rsplit("/", 1)[-1] for vid, p in jobs}
+    listed, rg = set(), RG()
 
-    def fetch(job):
+    def get_links(batch):
+        """one list request gives the links of 80 videos, far fewer calls than one per video"""
+        need = {}
+        for vid, _ in batch:
+            if vid.lower() not in URLS:
+                need[owner[vid]] = need.get(owner[vid], 0) + 1
+        for username, count in need.items():
+            if username in listed or not username or time_up():
+                continue
+            listed.add(username)
+            waiting = sum(1 for v in owner if owner[v] == username and v.lower() not in URLS)
+            if waiting > 3:                             # for a few videos single calls are cheaper
+                try:
+                    api_user_gifs(rg, username, None)
+                except Exception as e:
+                    print(f"  {username}: could not list links ({str(e)[:80]})")
+
+    def fetch(job, folder):
         """worker thread: downloads the files of one video"""
         vid, pending = job
         if not hasattr(local, "sess"):
             local.sess, local.token = _session(), None
-        try:
-            if local.token is None:
-                local.token = _api_token(local.sess)
-            gif, local.token = _api_gif(local.sess, local.token, vid)
-        except Exception as e:
-            print(f"  {vid}: API failed ({str(e)[:80]})")
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            if status in (404, 410):                    # deleted on RedGifs: never retry
-                for row in pending:
-                    row["Status"] = "gone"
-            return
-        urls = gif.get("urls") or {}
-        for row in pending:
-            url = (urls.get("hd") or urls.get("sd")) if is_video(row) else (urls.get("poster") or urls.get("thumbnail"))
-            if not url:
-                continue
-            dest = os.path.join(DOWNLOAD_DIR, row["File Name"])
+
+        def lookup():
             try:
-                if not os.path.exists(dest):
-                    _fetch_file(local.sess, url, dest)
+                if local.token is None:
+                    local.token = _api_token(local.sess)
+                gif, local.token = _api_gif(local.sess, local.token, vid)
+                return gif.get("urls") or {}
             except Exception as e:
-                print(f"  {row['File Name']}: failed ({str(e)[:80]})")
+                print(f"  {vid}: API failed ({str(e)[:80]})")
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                if status in (404, 410):                # deleted on RedGifs: never retry
+                    for row in pending:
+                        row["Status"] = "gone"
+                return None
+
+        cached = URLS.get(vid.lower())
+        urls = cached or lookup()
+        if urls is None:
+            return
+        for row in pending:
+            dest = os.path.join(folder, row["File Name"])
+            for attempt in (1, 2):
+                url = (urls.get("hd") or urls.get("sd")) if is_video(row) else (urls.get("poster") or urls.get("thumbnail"))
+                if not url:
+                    break
+                try:
+                    _fetch_file(local.sess, url, dest)
+                    break
+                except Exception as e:
+                    if attempt == 1 and cached:         # stored link may have expired: get a new one
+                        cached = None
+                        urls = lookup() or {}
+                        continue
+                    print(f"  {row['File Name']}: failed ({str(e)[:80]})")
+                    break
         time.sleep(DOWNLOAD_DELAY)
 
     began = time.time()
-    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
+    # the next batch downloads while the previous one uploads
+    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool, ThreadPoolExecutor(max_workers=1) as uploader:
+        upload = None
         for start in range(0, len(jobs), BATCH):
             if MEGA_FULL:
                 break
             if time_up():
                 print("  time budget reached - the rest continues in the next run")
                 break
-            os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+            folder = os.path.join(DOWNLOAD_DIR, f"batch{start // BATCH}")
+            os.makedirs(folder, exist_ok=True)
             batch = jobs[start:start + BATCH]
-            list(pool.map(fetch, batch))
-            mega_push()
-            save()
+            get_links(batch)
+            list(pool.map(lambda job: fetch(job, folder), batch))
+            if upload:
+                upload.result()                         # at most one batch waiting on disk
+                save()
+            upload = uploader.submit(mega_push, folder)
             done = start + len(batch)
-            print(f"  processed {done}/{len(jobs)} ({done / max(time.time() - began, 1) * 60:.0f} videos per minute)")
+            print(f"  downloaded {done}/{len(jobs)} ({done / max(time.time() - began, 1) * 60:.0f} videos per minute)")
+        if upload:
+            upload.result()
+            save()
 
 
 # ================= API SCRAPER (default; no browser needed) =================
@@ -465,23 +555,21 @@ class RG:
             if not self.token:
                 self.token = _api_token(self.s)
             url = path if path.startswith("http") else f"{RG_API}{path}"
+            PACE.wait()
             r = self.s.get(url, params=params, timeout=30,
                            headers={"Authorization": f"Bearer {self.token}"})
             if r.status_code == 401:
                 self.token = None
                 continue
             if r.status_code == 429:
-                try:
-                    wait = int(r.headers.get("Retry-After", ""))
-                except ValueError:
-                    wait = 0
-                wait = min(max(wait, 15 * (attempt + 1)), 180)
+                wait = retry_after(r, attempt)
                 print(f"  rate limited (429) - waiting {wait}s")
-                time.sleep(wait)
+                PACE.limited(wait)
                 continue
             if r.status_code >= 400:
                 last = f"HTTP {r.status_code}: {r.text[:150]}"
                 break
+            PACE.ok()
             return r.json()
         raise RuntimeError(last or "API refused (401/429)")
 
@@ -518,6 +606,8 @@ def api_user_gifs(rg, username, limit):
             for g in gifs:
                 if g.get("id") and g["id"] not in seen:
                     seen.add(g["id"])
+                    if g.get("urls"):
+                        URLS[g["id"].lower()] = g["urls"]
                     out.append(g)
                     got_new += 1
             pages = data.get("pages") or 1
@@ -526,7 +616,6 @@ def api_user_gifs(rg, username, limit):
                     or (total is not None and len(out) >= int(total))):
                 break
             page += 1
-            time.sleep(0.5)
         if limit and len(out) >= limit:
             break
         if total is not None and len(out) >= int(total):
@@ -677,7 +766,8 @@ def run():
 if __name__ == "__main__":
     if "--push-only" in sys.argv:      # safety-net step of the workflow
         load()
-        mega_push()
+        for folder, _, _ in os.walk(DOWNLOAD_DIR):
+            mega_push(folder)
         save()
     else:
         run()
