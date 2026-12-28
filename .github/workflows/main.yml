@@ -1,7 +1,7 @@
 name: scrape
 
 # Manual start only (no daily schedule). A run starts the next one by itself
-# only when time ran out with work left and Mega still has room.
+# while work is left and Mega still has room. Follow-up runs always use "append".
 on:
   workflow_dispatch:
     inputs:
@@ -35,6 +35,14 @@ on:
       clean_folders:
         description: "Mega folders to delete from every account before the run (comma-separated)"
         default: "redgifm"
+      reset_history:
+        description: "1 = forget used usernames (they can be scraped again)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      chain:
+        description: "Automatic counter - leave as it is"
+        default: "0.0"
 
 permissions:
   contents: read
@@ -104,7 +112,7 @@ jobs:
       # the script first cleans every Mega account, then scrapes, downloads and uploads
       - name: Run scraper
         id: scrape
-        timeout-minutes: 348
+        timeout-minutes: 340
         env:
           CLEAN_FOLDERS: ${{ inputs.clean_folders }}
           MODE: ${{ inputs.mode }}
@@ -114,14 +122,16 @@ jobs:
           MAX_VIDEOS: ${{ inputs.max_videos }}
           DOWNLOAD_VIDEOS: ${{ inputs.download_videos }}
           DOWNLOAD_THUMBS: ${{ inputs.download_thumbs }}
+          RESET_HISTORY: ${{ inputs.reset_history }}
+          CHAIN: ${{ inputs.chain }}
         run: |
-          # stop new work at minute 345 of the JOB (setup time included)
-          export RUN_MINUTES=$(( 345 - ($(date +%s) - JOB_START) / 60 ))
+          # stop new work at minute 325 of the JOB (setup time included); GitHub kills the job at 360
+          export RUN_MINUTES=$(( 325 - ($(date +%s) - JOB_START) / 60 ))
           python scrape.py
 
       - name: Final upload to Mega
         if: always() && steps.restore.outcome == 'success'
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
           if [ -n "$MEGA_REMOTES" ] && command -v rclone >/dev/null; then
             python scrape.py --push-only || true
@@ -139,17 +149,34 @@ jobs:
           overwrite: true
 
       - name: Start follow-up run if work is left
-        if: ${{ !cancelled() && steps.data.outcome != 'failure' }}      # cancelling a run by hand also stops the chain
+        # cancelling a run by hand also stops the chain
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' && steps.data.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           INPUTS: ${{ toJSON(inputs) }}
           CONTINUE: ${{ steps.scrape.outputs.continue }}
+          SAVED: ${{ steps.scrape.outputs.saved }}
+          OUTCOME: ${{ steps.scrape.outcome }}
+          CHAIN: ${{ inputs.chain }}
         run: |
           ELAPSED=$(( ($(date +%s) - JOB_START) / 60 ))
-          # "true" from the script, or the scraper was cut off by the time limit
-          if [ "$CONTINUE" = "true" ] || { [ -z "$CONTINUE" ] && [ "$ELAPSED" -ge 345 ]; }; then
-            echo "$INPUTS" | jq '.data_mode = "append"' |
-              gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
-          else
-            echo "No follow-up run needed"
+          RUN=${CHAIN%%.*}; RUN=${RUN:-0}
+          CRASHES=0
+          case "$CHAIN" in *.*) CRASHES=${CHAIN#*.} ;; esac
+          GO=false
+          if [ "$CONTINUE" = "true" ]; then
+            GO=true; CRASHES=0
+          elif [ "$OUTCOME" = "failure" ] && [ "$ELAPSED" -ge 320 ]; then
+            GO=true; CRASHES=0                      # cut off by the time limit
+          elif [ "$OUTCOME" = "failure" ] && [ "$CRASHES" -lt 3 ]; then
+            GO=true; CRASHES=$((CRASHES + 1))       # crashed: try again, at most 3 times in a row
+            sleep 120
           fi
+          if [ "$GO" != "true" ]; then
+            echo "No follow-up run needed"
+            exit 0
+          fi
+          # switch to append (and stop resetting) only once this run has written the new file
+          echo "$INPUTS" | jq --arg chain "$((RUN + 1)).$CRASHES" --arg saved "$SAVED" \
+              '.chain = $chain | if $saved == "true" then .data_mode = "append" | .reset_history = "0" else . end' |
+            gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" --json
