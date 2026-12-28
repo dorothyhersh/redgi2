@@ -14,7 +14,11 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 # ================= SETTINGS (environment variables, set by the workflow) =================
 MODE = os.getenv("MODE", "add")          # add = new usernames + all known creators | seed = only SEED | discover
-SEED = [u.strip().strip("/") for u in os.getenv("SEED", "").split(",") if u.strip()]
+# accepts "name", "@name" or a profile URL; the same name typed twice counts once
+_names = (u.strip().strip("/").rsplit("/", 1)[-1].lstrip("@") for u in os.getenv("SEED", "").split(","))
+SEED = list({u.lower(): u for u in _names if u}.values())
+RESET_HISTORY = os.getenv("RESET_HISTORY", "0") == "1"    # forget which usernames were used
+CHAIN = int((os.getenv("CHAIN") or "0").split(".")[0])    # 0 = started by hand, 1+ = automatic follow-up
 CREATOR_ORDER = os.getenv("CREATOR_ORDER", "best")
 TARGET_CREATORS = int(os.getenv("TARGET_CREATORS") or 5)   # discover mode
 MAX_VIDEOS = int(os.getenv("MAX_VIDEOS") or 0)             # videos per creator, 0 = all
@@ -65,6 +69,19 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 # ================= EXCEL FILE =================
 rows = []          # list of dicts with the COLS keys
+# every username ever used, kept even in "fresh" mode. status: queued | listed | empty | not found
+creators = {}      # lowercase username -> dict with the CREATOR_COLS keys
+CREATOR_SHEET = "Creators"
+CREATOR_COLS = ["username", "status", "videos", "files_on_mega", "first_added"]
+
+
+def remember(username, status="queued"):
+    """add a username to the history; returns False if it was used before"""
+    key = username.lower()
+    if key in creators:
+        return False
+    creators[key] = dict(zip(CREATOR_COLS, [username, status, "0", "0", time.strftime("%Y-%m-%d")]))
+    return True
 
 
 def tags_from(text):
@@ -101,10 +118,16 @@ def load():
     if not os.path.exists(DATA_FILE):
         return
     book = load_workbook(DATA_FILE, read_only=True)     # a damaged file stops the run
-    table = []
-    if SHEET in book.sheetnames:
-        table = [["" if v is None else str(v) for v in r] for r in book[SHEET].iter_rows(values_only=True)]
+    def read(name):
+        if name not in book.sheetnames:
+            return []
+        return [["" if v is None else str(v) for v in r] for r in book[name].iter_rows(values_only=True)]
+    table, history = read(SHEET), read(CREATOR_SHEET)
     book.close()
+    for r in history[1:]:
+        rec = dict(zip(history[0], r))
+        if rec.get("username"):
+            creators[rec["username"].lower()] = {c: rec.get(c, "") for c in CREATOR_COLS}
     if not table:
         return
     records = [dict(zip(table[0], r)) for r in table[1:]]
@@ -127,14 +150,27 @@ def save():
     ws = book.active
     ws.title = SHEET
     ws.append(COLS)
+    total, done = {}, {}
     for row in rows:
         ws.append([ILLEGAL_CHARACTERS_RE.sub("", row[c])[:32767] for c in COLS])
         for cell in ws[ws.max_row]:
             if cell.data_type == "f":                   # text starting with "=" is not a formula
                 cell.data_type = "s"
+        key = row["creator_path"].rsplit("/", 1)[-1].lower()
+        total.setdefault(key, set()).add(row["video_id"])
+        done[key] = done.get(key, 0) + bool(row["mega_account"])
     for letter, width in zip("ABCDEFG", (48, 45, 60, 24, 36, 16, 14)):
         ws.column_dimensions[letter].width = width
     ws.freeze_panes = "A2"
+    hs = book.create_sheet(CREATOR_SHEET)
+    hs.append(CREATOR_COLS)
+    for key, c in creators.items():
+        if key in total:                                # counts of the current data
+            c["videos"], c["files_on_mega"] = str(len(total[key])), str(done[key])
+        hs.append([c[k] for k in CREATOR_COLS])
+    for letter, width in zip("ABCDE", (30, 12, 10, 16, 14)):
+        hs.column_dimensions[letter].width = width
+    hs.freeze_panes = "A2"
     book.save(DATA_FILE + ".tmp")
     os.replace(DATA_FILE + ".tmp", DATA_FILE)
 
@@ -267,7 +303,7 @@ def organise_mega():
     in the .xlsx which account already holds each file (so nothing is downloaded twice)."""
     if not MEGA_REMOTES or not shutil.which("rclone"):
         return
-    creators = {p.rsplit("/", 1)[-1] for p in known_paths()} | set(SEED)
+    names = {p.rsplit("/", 1)[-1] for p in known_paths()} | set(SEED)
     where = {}
     for remote in MEGA_REMOTES:
         top = f"{remote}:{MEGA_FOLDER}"
@@ -276,7 +312,7 @@ def organise_mega():
         # rclone cannot move a folder into its own parent, so go through a temporary folder
         temp = f"{remote}:{MEGA_FOLDER}_moving"
         flags = ["--transfers", str(UPLOAD_TRANSFERS)]
-        for sub in [d for d in subs if d in creators]:
+        for sub in [d for d in subs if d in names]:
             res = _rclone("move", f"{top}/{sub}", temp, *flags)
             if res.returncode == 0:
                 _rclone("rmdirs", f"{top}/{sub}")
@@ -352,21 +388,26 @@ def mega_all_full():
     return bool(MEGA_REMOTES) and bool(shutil.which("rclone")) and mega_pick(MEGA_MIN_FREE) is None
 
 
+def pending_rows():
+    """files that still have to be downloaded and uploaded"""
+    only = {f"/users/{u}".lower() for u in SEED} if MODE == "seed" else None
+    return [r for r in rows
+            if (DOWNLOAD_VIDEOS if is_video(r) else DOWNLOAD_THUMBS)
+            and not r["mega_account"] and r["Status"] != "gone"
+            and (not only or r["creator_path"].lower() in only)]
+
+
 def download_all():
     """download every file that is not uploaded yet, in batches, and upload after each batch"""
-    global PROGRESS
-    only = {f"/users/{u}".lower() for u in SEED} if MODE == "seed" else None
     todo = {}                                           # video id -> its pending rows
-    for row in rows:
-        wanted = DOWNLOAD_VIDEOS if is_video(row) else DOWNLOAD_THUMBS
-        if wanted and not row["mega_account"] and (not only or row["creator_path"].lower() in only):
-            todo.setdefault(row["video_id"], []).append(row)
+    for row in pending_rows():
+        todo.setdefault(row["video_id"], []).append(row)
     jobs = list(todo.items())
     print(f"\n{len(jobs)} videos to download -> {MEGA_FOLDER}/")
     local = threading.local()
 
     def fetch(job):
-        """worker thread: returns the number of files downloaded"""
+        """worker thread: downloads the files of one video"""
         vid, pending = job
         if not hasattr(local, "sess"):
             local.sess, local.token = _session(), None
@@ -376,9 +417,12 @@ def download_all():
             gif, local.token = _api_gif(local.sess, local.token, vid)
         except Exception as e:
             print(f"  {vid}: API failed ({str(e)[:80]})")
-            return 0
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status in (404, 410):                    # deleted on RedGifs: never retry
+                for row in pending:
+                    row["Status"] = "gone"
+            return
         urls = gif.get("urls") or {}
-        got = 0
         for row in pending:
             url = (urls.get("hd") or urls.get("sd")) if is_video(row) else (urls.get("poster") or urls.get("thumbnail"))
             if not url:
@@ -387,11 +431,9 @@ def download_all():
             try:
                 if not os.path.exists(dest):
                     _fetch_file(local.sess, url, dest)
-                got += 1
             except Exception as e:
                 print(f"  {row['File Name']}: failed ({str(e)[:80]})")
         time.sleep(DOWNLOAD_DELAY)
-        return got
 
     began = time.time()
     with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as pool:
@@ -403,7 +445,7 @@ def download_all():
                 break
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
             batch = jobs[start:start + BATCH]
-            PROGRESS += sum(pool.map(fetch, batch))
+            list(pool.map(fetch, batch))
             mega_push()
             save()
             done = start + len(batch)
@@ -511,35 +553,63 @@ def discover(rg, need):
             break
         for it in items:
             path = f"/users/{it.get('username')}"
-            if it.get("username") and path not in known_paths() and len(paths) < need:
+            if it.get("username") and len(paths) < need and remember(it["username"]):
                 paths.append(path)
         page += 1
     return paths
 
 
+def import_history():
+    """add usernames from the data rows; in fresh mode, then drop the rows"""
+    for r in rows:                                      # data made before the history existed
+        if r["creator_path"]:
+            remember(r["creator_path"].rsplit("/", 1)[-1], "listed")
+    if FRESH:
+        for r in pending_rows():                        # unfinished creators are scraped again, not skipped
+            key = r["creator_path"].rsplit("/", 1)[-1].lower()
+            if key in creators:
+                creators[key]["status"] = "queued"
+        rows.clear()
+
+
+def queue_usernames():
+    """record the new usernames before any scraping, so a follow-up run cannot lose them"""
+    for u in SEED:
+        if not remember(u) and CHAIN == 0:
+            status = creators[u.lower()]["status"]
+            print(f"'{u}': used before, " + ("not finished yet - continuing" if status == "queued"
+                                             else f"skipping ({status})"))
+
+
 def list_videos(rg):
-    """add rows for videos that are not in the .xlsx yet"""
+    """scrape the usernames that are still queued; finished ones are never scraped again"""
     global RETRY_LATER, PROGRESS
-    paths = [f"/users/{u}" for u in SEED]
-    if MODE != "seed":
-        paths = list(dict.fromkeys(known_paths() + paths))
-    if MODE == "discover":
-        paths += discover(rg, TARGET_CREATORS - len(paths))
-    print("creators:", len(paths))
-    for path in paths:
+    if MODE == "discover" and CHAIN == 0:
+        print(f"discovered {len(discover(rg, TARGET_CREATORS))} new creators")
+        save()
+    queued = [c for c in creators.values() if c["status"] == "queued"]
+    if MODE == "seed":
+        wanted = {u.lower() for u in SEED}
+        queued = [c for c in queued if c["username"].lower() in wanted]
+    print("creators to scrape:", len(queued))
+    for creator in queued:
         if time_up():
             break
-        username = path.rsplit("/", 1)[-1]
+        username = creator["username"]
+        path = f"/users/{username}"
         print("->", path)
         known = {r["video_id"] for r in rows}
         have = len({r["video_id"] for r in rows if r["creator_path"] == path})
         if MAX_VIDEOS > 0 and have >= MAX_VIDEOS:
+            creator["status"] = "listed"
             continue
         try:
             found, _, complete = api_user_gifs(rg, username, MAX_VIDEOS + have if MAX_VIDEOS > 0 else None)
         except Exception as e:
             print("  video list failed:", str(e)[:150])
-            if "404" not in str(e):
+            if "404" in str(e) or "410" in str(e):
+                creator["status"] = "not found"
+            else:
                 RETRY_LATER = True
             continue
         if not complete:
@@ -556,17 +626,27 @@ def list_videos(rg):
             known.add(gid)
             added += 1
         PROGRESS += added
+        if complete:
+            creator["status"] = "listed" if have or added else "empty"
         save()
         print(f"  {added} new videos")
 
 
 def run():
-    global MEGA_FULL
+    global MEGA_FULL, PROGRESS
+    load()
+    if RESET_HISTORY:
+        print("RESET_HISTORY = 1: all usernames count as new again")
+        creators.clear()
+        if FRESH:
+            rows.clear()                                # nothing to carry over
     if FRESH:
-        print("DATA_MODE = fresh: the old .xlsx is ignored and will be replaced")
-    else:
-        load()
+        print("DATA_MODE = fresh: old video rows are dropped, the username history is kept")
+    import_history()
     backfill()
+    queue_usernames()
+    save()                      # from here on a follow-up run can safely use "append"
+    write_output("saved", "true")
     try:
         mega_cleanup()          # first of all: delete CLEAN_FOLDERS, empty trash
         organise_mega()
@@ -576,10 +656,16 @@ def run():
             write_output("continue", "false")
             return
         list_videos(RG())
+        uploaded = sum(1 for r in rows if r["mega_account"])
         download_all()
         files = sum(1 for r in rows if r["mega_account"])
-        print(f"\nfinished. {files} files on Mega, {len(rows) - files} still waiting")
-        more = (DEADLINE_HIT or (RETRY_LATER and PROGRESS > 0)) and not MEGA_FULL
+        PROGRESS += files - uploaded
+        waiting = len(pending_rows())
+        queued = sum(1 for c in creators.values() if c["status"] == "queued")
+        print(f"\nfinished. {files} files on Mega, {waiting} still waiting, {queued} creators not fully scraped")
+        # continue while work is left; a run that achieved nothing ends the chain (no endless loop)
+        left = waiting > 0 or queued > 0 or RETRY_LATER
+        more = left and (DEADLINE_HIT or PROGRESS > 0) and not MEGA_FULL
         if more and not DEADLINE_HIT:
             print("  cooling down 5 min before the follow-up run")
             time.sleep(300)
